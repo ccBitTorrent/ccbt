@@ -377,7 +377,9 @@ class MonitoringScreen(Screen):  # type: ignore[misc]
         """Mount the screen and start refresh interval."""
         # Use app's data provider when available (daemon parity: reads via DataProvider)
         self._data_provider = getattr(self.app, "_data_provider", None)
-        # Initialize command executor (import here to avoid circular import)
+        # Inherit app's command executor when available before constructing a fallback
+        if self._command_executor is None:
+            self._command_executor = getattr(self.app, "_command_executor", None)
         if self._command_executor is None:
             # Import CommandExecutor from commands module
             try:

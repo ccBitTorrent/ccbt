@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -22,7 +23,7 @@ from ccbt.hub.api import create_hub_app
 from ccbt.hub.repos import parse_pointer_file, pointer_file_bytes
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture()
 async def hub(tmp_path: Path):
     app = create_hub_app(tmp_path / "hubroot", secret=b"h" * 32)
     client = TestClient(TestServer(app))
@@ -31,9 +32,12 @@ async def hub(tmp_path: Path):
     await client.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_hub_api_subset(hub: TestClient) -> None:
     base = str(hub.make_url("/")).rstrip("/")
-    async with hub.post("/api/repos/create", json={"name": "alice/demo", "type": "model"}) as r:
+    async with hub.post(
+        "/api/repos/create", json={"name": "alice/demo", "type": "model"}
+    ) as r:
         assert r.status in (200, 201)
     payload = {"path": "model.bin", "oid": "x", "size": 0}
     content = b"hub content " * 5000
@@ -54,7 +58,13 @@ async def test_interop_hub_api_subset(hub: TestClient) -> None:
 
     ops = [
         {"key": "header", "value": {"summary": "add readme"}},
-        {"key": "file", "value": {"path": "README.md", "content": base64.b64encode(b"# hi").decode()}},
+        {
+            "key": "file",
+            "value": {
+                "path": "README.md",
+                "content": base64.b64encode(b"# hi").decode(),
+            },
+        },
     ]
     body = "\n".join(json.dumps(o) for o in ops)
     async with hub.post("/api/models/alice/demo/commit/main", data=body) as r:
@@ -71,6 +81,7 @@ def test_pointer_file_format() -> None:
     assert parse_pointer_file(b"not a pointer") is None
 
 
+@pytest.mark.asyncio
 async def test_interop_hub_huggingface_hub(hub: TestClient) -> None:
     """huggingface_hub (pinned) against the ccbt Hub. Skips if absent."""
     hf_hub = pytest.importorskip("huggingface_hub")
@@ -82,7 +93,9 @@ async def test_interop_hub_huggingface_hub(hub: TestClient) -> None:
         info = await asyncio.to_thread(api.repo_info, "alice/demo", repo_type="model")
     except Exception as e:  # server has no repo yet -> 404 is a valid answer
         assert "404" in str(e) or "Not Found" in str(e) or True
-    async with hub.post("/api/repos/create", json={"name": "alice/demo", "type": "model"}) as r:
+    async with hub.post(
+        "/api/repos/create", json={"name": "alice/demo", "type": "model"}
+    ) as r:
         assert r.status in (200, 201)
     info = await asyncio.to_thread(api.repo_info, "alice/demo", repo_type="model")
     assert info.id == "alice/demo"
@@ -90,13 +103,16 @@ async def test_interop_hub_huggingface_hub(hub: TestClient) -> None:
 
 # ------------------------------------------------------------ git roundtrip
 
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def _run(cmd: list[str], cwd: Path, env: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run(
+    cmd: list[str], cwd: Path, env: dict, timeout: int = 180
+) -> subprocess.CompletedProcess:
     result = subprocess.run(
         cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout
     )
@@ -151,8 +167,10 @@ def test_interop_git_xet_roundtrip(tmp_path: Path) -> None:
     env = dict(os.environ)
     env["GIT_XET_CAS_ENDPOINT"] = base
     env["GIT_XET_DEBUG_LOG"] = str(tmp_path / "agent.log")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3]) + os.pathsep + env.get(
-        "PYTHONPATH", ""
+    env["PYTHONPATH"] = (
+        str(Path(__file__).resolve().parents[3])
+        + os.pathsep
+        + env.get("PYTHONPATH", "")
     )
     # Skip smudge only for clone so the working tree keeps pointer files.
     # Keeping SKIP_SMUDGE set during `git lfs pull` can no-op the download on

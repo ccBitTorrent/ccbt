@@ -2682,10 +2682,17 @@ class IPCServer:
                     download_rate=float(status.get("download_rate", 0.0) or 0.0),
                     upload_rate=float(status.get("upload_rate", 0.0) or 0.0),
                     num_peers=int(status.get("connected_peers", 0) or 0),
-                    num_seeds=int(status.get("active_peers", 0) or 0),
+                    num_seeds=int(status.get("seeds_connected", 0) or 0),
                     total_size=int(status.get("total_size", 0) or 0),
                     downloaded=int(status.get("downloaded", 0) or 0),
                     uploaded=int(status.get("uploaded", 0) or 0),
+                    left=int(status.get("left", 0) or 0),
+                    is_private=bool(status.get("is_private", False)),
+                    output_dir=status.get("output_dir") or None,
+                    pieces_completed=int(status.get("pieces_completed", 0) or 0),
+                    pieces_total=int(status.get("pieces_total", 0) or 0),
+                    productive_peers=int(status.get("productive_peers", 0) or 0),
+                    requestable_peers=int(status.get("requestable_peers", 0) or 0),
                 )
                 for info_hash_hex, status in status_dict.items()
             ]
@@ -3299,6 +3306,18 @@ class IPCServer:
                                 # If fallback fails, use 0 values (already set above)
                                 pass
 
+                        failure_detail = getattr(
+                            tracker_session_obj, "quarantine_reason", None
+                        ) or getattr(tracker_session_obj, "last_failure_reason", None)
+                        if tracker_session_obj.failure_count == 0:
+                            err_text = None
+                        elif failure_detail:
+                            err_text = f"{failure_detail} (x{tracker_session_obj.failure_count})"
+                        else:
+                            err_text = (
+                                f"Failed {tracker_session_obj.failure_count} times"
+                            )
+
                         tracker_infos.append(
                             TrackerInfo(
                                 url=url,
@@ -3307,15 +3326,24 @@ class IPCServer:
                                 peers=peers,
                                 downloaders=downloaders,
                                 last_update=tracker_session_obj.last_announce,
-                                error=None
-                                if tracker_session_obj.failure_count == 0
-                                else f"Failed {tracker_session_obj.failure_count} times",
+                                error=err_text,
                             )
                         )
 
             # Add any trackers from announce_list that aren't in sessions yet
+            # (compare canonical endpoints so udp://host:port/announce does not
+            # duplicate an active session keyed as udp://host:port).
+            from ccbt.utils.tracker_utils import canonical_tracker_endpoint_key
+
+            seen_endpoints = {
+                canonical_tracker_endpoint_key(t.url) for t in tracker_infos if t.url
+            }
             for url in tracker_urls:
-                if url and not any(t.url == url for t in tracker_infos):
+                if not url:
+                    continue
+                ep_key = canonical_tracker_endpoint_key(url)
+                if ep_key and ep_key not in seen_endpoints:
+                    seen_endpoints.add(ep_key)
                     tracker_infos.append(
                         TrackerInfo(
                             url=url,

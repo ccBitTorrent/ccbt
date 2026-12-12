@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from ccbt.cas_server.app import create_app
@@ -46,7 +47,7 @@ def _build(blob: bytes):
     return xorb, shard, info, pairs
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture()
 async def server(tmp_path: Path):
     app = create_app(tmp_path / "cas", tokens=TOKENS, secret=b"s" * 32)
     client = TestClient(TestServer(app))
@@ -59,6 +60,7 @@ def _client(tc: TestClient, token: str = "writer-token") -> CasHttpClient:
     return CasHttpClient(str(tc.make_url("/")).rstrip("/"), token_provider=token)
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_client_openxet(server) -> None:
     """Our CAS client completes a full roundtrip against our CAS server."""
     blob = bytes(range(256)) * 2000
@@ -75,6 +77,7 @@ async def test_interop_cas_client_openxet(server) -> None:
         await client.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_server_auth_scopes(server) -> None:
     blob = b"scoped" * 3000
     xorb, shard, info, _pairs = _build(blob)
@@ -100,6 +103,7 @@ async def test_interop_cas_server_auth_scopes(server) -> None:
         await anon.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_server_persistence(tmp_path: Path) -> None:
     blob = b"persist me" * 4000
     xorb, shard, info, _pairs = _build(blob)
@@ -127,6 +131,7 @@ async def test_interop_cas_server_persistence(tmp_path: Path) -> None:
         await tc2.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_hf_xet_against_ccbt_cas(server) -> None:
     """Real hf_xet (Rust extension) talking to the ccbt CAS server.
 

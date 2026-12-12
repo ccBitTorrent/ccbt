@@ -114,7 +114,7 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
             "Protocols", "Xet Management", "Ctrl+X", key="xet_management"
         )
         menu_table.add_row(
-            "Protocols", "IPFS Management", "Ctrl+I", key="ipfs_management"
+            "Protocols", "IPFS Management", "Ctrl+Y", key="ipfs_management"
         )
         menu_table.add_row("Protocols", "SSL Config", "Ctrl+S", key="ssl_config")
         menu_table.add_row("Protocols", "Proxy Config", "Ctrl+P", key="proxy_config")

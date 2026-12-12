@@ -181,28 +181,69 @@ def resolve_daemon_connection_params(
     return port, api_key, config_path
 
 
+def _is_windows_process_alive(pid: int) -> bool:
+    """Fast Win32 kernel handle probe (~5 us vs ~150 ms for tasklist.exe)."""
+    import ctypes
+    from ctypes import wintypes
+
+    process_query_limited_information = 0x1000
+    synchronize = 0x00100000
+    wait_timeout = 0x00000102
+    wait_object_0 = 0x00000000
+    still_active = 259
+    error_access_denied = 5
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(
+        process_query_limited_information | synchronize, False, int(pid)
+    )
+    has_sync = True
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == error_access_denied:
+            handle = kernel32.OpenProcess(
+                process_query_limited_information, False, int(pid)
+            )
+            has_sync = False
+            if not handle:
+                return ctypes.get_last_error() == error_access_denied
+        else:
+            return False
+
+    try:
+        if has_sync:
+            wait_res = kernel32.WaitForSingleObject(handle, 0)
+            if wait_res == wait_timeout:
+                return True
+            if wait_res == wait_object_0:
+                return False
+        exit_code = wintypes.DWORD(0)
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return int(exit_code.value) == still_active
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def is_process_alive(pid: int) -> bool:
     """Return True when ``pid`` refers to a live process."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        tasklist_path = shutil.which("tasklist")
-        if not tasklist_path:
-            tasklist_path = os.path.join(
-                os.environ.get("SYSTEMROOT", "C:\\Windows"),
-                "System32",
-                "tasklist.exe",
-            )
         try:
-            result = subprocess.run(
-                [tasklist_path, "/FI", f"PID eq {pid}", "/FO", "CSV"],
-                check=False,
-                capture_output=True,
-                timeout=2,
-                text=True,
-            )
-            output = (result.stdout or "").strip()
-            return f'"{pid}"' in output or f",{pid}," in output
+            return _is_windows_process_alive(pid)
         except Exception as e:
             logger.debug("Could not verify process %d on Windows: %s", pid, e)
             return False
@@ -217,8 +258,9 @@ def is_process_alive(pid: int) -> bool:
 def get_live_daemon_pid() -> Optional[int]:
     """Return PID when daemon PID or lock file points at a live process."""
     daemon_manager = DaemonManager()
+    # get_pid() already verifies liveness via is_process_alive().
     pid = daemon_manager.get_pid()
-    if pid is not None and is_process_alive(pid):
+    if pid is not None:
         return pid
 
     if daemon_manager.lock_file.exists():

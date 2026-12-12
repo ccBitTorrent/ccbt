@@ -227,6 +227,7 @@ class TorrentStatusResponse(BaseModel):
     total_size: int = Field(0, description="Total size in bytes")
     downloaded: int = Field(0, description="Downloaded bytes")
     uploaded: int = Field(0, description="Uploaded bytes")
+    left: int = Field(0, description="Remaining bytes to download")
     is_private: bool = Field(False, description="Whether torrent is private (BEP 27)")
     output_dir: Optional[str] = Field(
         None, description="Output directory where files are saved"

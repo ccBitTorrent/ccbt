@@ -209,6 +209,7 @@ class TrackerSession:
     backoff_delay: float = 1.0
     quarantine_until: float = 0.0
     quarantine_reason: Optional[str] = None
+    last_failure_reason: Optional[str] = None
     performance: TrackerPerformance = None  # type: ignore[assignment]
     # Statistics from last tracker response (announce or scrape)
     last_complete: Optional[int] = None  # Number of seeders (complete peers)
@@ -1036,23 +1037,41 @@ class AsyncTrackerClient:
         if tracker_host:
             self._increment_session_metric(tracker_host, f"failure_tier_{failure_tier}")
 
+        def _cfg_float(attr: str, default: float) -> float:
+            raw = getattr(getattr(self, "config", None), "network", None)
+            val = getattr(raw, attr, default) if raw is not None else default
+            return (
+                float(val)
+                if isinstance(val, (int, float)) and not isinstance(val, bool)
+                else default
+            )
+
+        def _cfg_int(attr: str, default: int) -> int:
+            raw = getattr(getattr(self, "config", None), "network", None)
+            val = getattr(raw, attr, default) if raw is not None else default
+            return (
+                int(val)
+                if isinstance(val, (int, float)) and not isinstance(val, bool)
+                else default
+            )
+
         if failure_tier == "critical":
             # Malformed HTML responses are almost certainly wrong endpoint usage.
-            cooldown_seconds = float(
-                self.config.network.tracker_payload_failure_quarantine_seconds
+            cooldown_seconds = _cfg_float(
+                "tracker_payload_failure_quarantine_seconds", 120.0
             )
             should_quarantine = failure_streak >= 1
         elif failure_tier == "high":
             # Parse/encoding glitches on otherwise reachable trackers are transient.
-            cooldown_seconds = float(
-                self.config.network.tracker_payload_failure_quarantine_seconds
+            cooldown_seconds = _cfg_float(
+                "tracker_payload_failure_quarantine_seconds", 45.0
             )
             cooldown_seconds = max(min(cooldown_seconds, 45.0), 10.0)
             should_quarantine = failure_streak >= 3
         elif failure_tier == "medium":
             # Repeated network failures should throttle requests temporarily.
-            cooldown_seconds = float(
-                self.config.network.tracker_network_failure_quarantine_seconds
+            cooldown_seconds = _cfg_float(
+                "tracker_network_failure_quarantine_seconds", 60.0
             )
             cooldown_seconds = max(min(cooldown_seconds, 240.0), 15.0)
             should_quarantine = failure_streak >= 2
@@ -1066,7 +1085,7 @@ class AsyncTrackerClient:
                     "connection refused",
                 )
             )
-            esc = int(self.config.network.tracker_dns_refused_escalation_streak)
+            esc = _cfg_int("tracker_dns_refused_escalation_streak", 2)
             if dns_or_refused and failure_streak >= esc:
                 should_quarantine = failure_streak >= 1
                 cooldown_seconds = min(cooldown_seconds * 1.35, 600.0)
@@ -1713,21 +1732,40 @@ class AsyncTrackerClient:
                                 "UDP tracker announce failed for %s and no explicit HTTP fallback tracker is configured; treating tracker as UDP-only",
                                 normalized_url,
                             )
+                            self._handle_tracker_failure(
+                                normalized_url,
+                                failure_reason="UDP announce timed out (no response)",
+                            )
+                            self._update_tracker_performance(
+                                normalized_url,
+                                time.time() - start_time,
+                                0,
+                                False,
+                            )
                             _tracker_announce_skip_reason.set(
                                 "udp_announce_no_response_no_http_fallback"
                             )
                             return None
                     else:
-                        # UDP announce succeeded - return result
+                        # UDP announce succeeded - update session & performance metrics
                         peers, interval, seeders, leechers = udp_result
-                        # Handle None interval (use default if None)
                         interval_value = interval if interval is not None else 1800
-                        return TrackerResponse(
+                        response = TrackerResponse(
                             peers=peers or [],
                             interval=interval_value,
                             complete=seeders,  # Use 'complete' instead of 'seeders'
                             incomplete=leechers,  # Use 'incomplete' instead of 'leechers'
                         )
+                        self._update_tracker_session(normalized_url, response)
+                        peer_count = len(response.peers) if response.peers else 0
+                        self._update_tracker_performance(
+                            normalized_url,
+                            time.time() - start_time,
+                            peer_count,
+                            True,
+                        )
+                        self.health_manager.record_tracker_result(normalized_url, True)
+                        return response
                 except Exception as udp_error:
                     self._increment_session_metric(
                         tracker_host, "udp_connect_failure_count"
@@ -1755,6 +1793,16 @@ class AsyncTrackerClient:
                             "UDP tracker announce failed for %s: %s, and no explicit HTTP fallback tracker exists (UDP-only path)",
                             normalized_url,
                             udp_error,
+                        )
+                        self._handle_tracker_failure(
+                            normalized_url,
+                            failure_reason=str(udp_error),
+                        )
+                        self._update_tracker_performance(
+                            normalized_url,
+                            time.time() - start_time,
+                            0,
+                            False,
                         )
                         _tracker_announce_skip_reason.set(
                             "udp_announce_error_no_http_fallback"
@@ -3194,6 +3242,7 @@ class AsyncTrackerClient:
         session.failure_streak = 0
         session.quarantine_until = 0.0
         session.quarantine_reason = None
+        session.last_failure_reason = None
 
         # Store statistics from tracker response (announce responses contain complete/incomplete)
         # Note: downloaded count is only available in scrape responses, which are handled separately
@@ -3218,6 +3267,8 @@ class AsyncTrackerClient:
         session.failure_count += 1
         session.last_failure = time.time()
         session.failure_streak += 1
+        if failure_reason:
+            session.last_failure_reason = str(failure_reason)
 
         # Record failure in health manager
         self.health_manager.record_tracker_result(url, False)
@@ -3225,11 +3276,29 @@ class AsyncTrackerClient:
         # Exponential backoff with jitter
         import random
 
-        base_delay = getattr(self.config.network, "retry_base_delay", 1.0)
-        max_delay = getattr(self.config.network, "retry_max_delay", 300.0)
-        use_exponential = getattr(
-            self.config.network, "retry_exponential_backoff", True
+        net_cfg = getattr(getattr(self, "config", None), "network", None)
+        raw_base = (
+            getattr(net_cfg, "retry_base_delay", 1.0) if net_cfg is not None else 1.0
         )
+        raw_max = (
+            getattr(net_cfg, "retry_max_delay", 300.0) if net_cfg is not None else 300.0
+        )
+        raw_exp = (
+            getattr(net_cfg, "retry_exponential_backoff", True)
+            if net_cfg is not None
+            else True
+        )
+        base_delay = (
+            float(raw_base)
+            if isinstance(raw_base, (int, float)) and not isinstance(raw_base, bool)
+            else 1.0
+        )
+        max_delay = (
+            float(raw_max)
+            if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool)
+            else 300.0
+        )
+        use_exponential = bool(raw_exp) if isinstance(raw_exp, bool) else True
 
         if use_exponential:
             # Exponential: base * 2^failure_count + random jitter
@@ -4635,11 +4704,29 @@ class TrackerClient:
         # Exponential backoff with jitter
         import random
 
-        base_delay = getattr(self.config.network, "retry_base_delay", 1.0)
-        max_delay = getattr(self.config.network, "retry_max_delay", 300.0)
-        use_exponential = getattr(
-            self.config.network, "retry_exponential_backoff", True
+        net_cfg = getattr(getattr(self, "config", None), "network", None)
+        raw_base = (
+            getattr(net_cfg, "retry_base_delay", 1.0) if net_cfg is not None else 1.0
         )
+        raw_max = (
+            getattr(net_cfg, "retry_max_delay", 300.0) if net_cfg is not None else 300.0
+        )
+        raw_exp = (
+            getattr(net_cfg, "retry_exponential_backoff", True)
+            if net_cfg is not None
+            else True
+        )
+        base_delay = (
+            float(raw_base)
+            if isinstance(raw_base, (int, float)) and not isinstance(raw_base, bool)
+            else 1.0
+        )
+        max_delay = (
+            float(raw_max)
+            if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool)
+            else 300.0
+        )
+        use_exponential = bool(raw_exp) if isinstance(raw_exp, bool) else True
 
         if use_exponential:
             # Exponential: base * 2^failure_count + random jitter

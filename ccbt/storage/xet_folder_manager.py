@@ -124,6 +124,7 @@ class XetFolder:
         self._bootstrap_pending = bool(parsed_metadata)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stopped = False
+        self._pending_change_tasks: set[asyncio.Task[None]] = set()
 
         if self.parsed_metadata and self.workspace_id is None:
             self.workspace_id = self._tonic_file.get_info_hash(self.parsed_metadata)
@@ -210,6 +211,12 @@ class XetFolder:
             await self._realtime_sync.stop()
             self._realtime_sync = None
         await self.folder_watcher.stop()
+        if self._pending_change_tasks:
+            pending = list(self._pending_change_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._pending_change_tasks.clear()
         await self.sync_manager.stop()
         await self.dedup.aclose()
         self.logger.info("Stopped XET folder sync for %s", self.folder_path)
@@ -503,15 +510,19 @@ class XetFolder:
             file_path: Path to changed file
 
         """
+        if self._stopped or not self.folder_watcher.is_watching:
+            return
         path_parts = Path(file_path).parts
         if path_parts and path_parts[0] in {".git", ".xet"}:
             return
         self.logger.debug("Folder change detected: %s - %s", event_type, file_path)
 
         def _schedule() -> None:
-            asyncio.create_task(  # noqa: RUF006
-                self._queue_folder_change(event_type, file_path)
-            )
+            if self._stopped or not self.folder_watcher.is_watching:
+                return
+            task = asyncio.create_task(self._queue_folder_change(event_type, file_path))
+            self._pending_change_tasks.add(task)
+            task.add_done_callback(self._pending_change_tasks.discard)
 
         if self._loop is None or not self._loop.is_running():
             return
@@ -525,11 +536,16 @@ class XetFolder:
             file_path: Path to changed file
 
         """
+        if self._stopped or not self.folder_watcher.is_watching:
+            return
         try:
             git_ref = self.sync_manager.get_current_git_ref()
             if self.git_versioning:
                 git_ref = await self.git_versioning.get_current_commit()
                 self.sync_manager.set_current_git_ref(git_ref)
+
+            if self._stopped or not self.folder_watcher.is_watching:
+                return
 
             deleted = event_type == "deleted"
             file_metadata = None
@@ -539,6 +555,9 @@ class XetFolder:
                 if file_metadata is None:
                     return
                 chunk_hash = file_metadata.file_hash
+
+            if self._stopped or not self.folder_watcher.is_watching:
+                return
 
             await self._refresh_metadata_snapshot()
             await self.sync_manager.queue_update(

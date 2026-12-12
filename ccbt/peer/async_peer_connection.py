@@ -9130,8 +9130,22 @@ class AsyncPeerConnectionManager:
                 peer_info.ip, peer_info.port, spec_timeout
             )
 
+        async def _cleanup_loser(loser_kind: str, loser_payload: Any) -> None:
+            if (
+                loser_kind == "tcp"
+                and isinstance(loser_payload, tuple)
+                and len(loser_payload) == 2
+            ):
+                _reader, writer = loser_payload
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                        if hasattr(writer, "wait_closed"):
+                            await writer.wait_closed()
+
         kind, payload = await race_first_success(
-            {"utp": utp_connection.connect(), "tcp": _tcp_dial()}
+            {"utp": utp_connection.connect(), "tcp": _tcp_dial()},
+            cleanup_loser=_cleanup_loser,
         )
         if kind == "tcp":
             # uTP lost: make sure it does not hold sockets/state.

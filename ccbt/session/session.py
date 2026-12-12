@@ -319,6 +319,7 @@ class AsyncTorrentSession:
             or 10.0,
         )
         self._swarm_connect_phase_started_monotonic: Optional[float] = None
+        self._ramp_metrics: Optional[Any] = None
         # Task tracking for piece verification and download completion
         # These are sets to track asyncio tasks and prevent garbage collection
         self._piece_verified_tasks: set[asyncio.Task[None]] = set()
@@ -1109,6 +1110,19 @@ class AsyncTorrentSession:
             self._peer_count_low_recovery_task = None
         self._peer_count_low_recovery_started_monotonic.pop(info_hash_key, None)
 
+    def _ensure_ramp_metrics(self) -> Optional[Any]:
+        """Lazily bind ``RampMetrics`` to ``_swarm_connect_phase_started_monotonic``."""
+        start = self._swarm_connect_phase_started_monotonic
+        if start is None:
+            return None
+        ramp = getattr(self, "_ramp_metrics", None)
+        if ramp is None or getattr(ramp, "started_monotonic", None) != float(start):
+            from ccbt.performance.acceleration import RampMetrics
+
+            ramp = RampMetrics(started_monotonic=float(start))
+            self._ramp_metrics = ramp
+        return ramp
+
     def _touch_swarm_usefulness_latency_metrics(
         self, requestable_peers: int, productive_peers: int
     ) -> None:
@@ -1121,6 +1135,10 @@ class AsyncTorrentSession:
         now = time.monotonic()
         elapsed = now - float(start)
         m = self._peer_discovery_metrics
+        ramp = self._ensure_ramp_metrics()
+        if ramp is not None:
+            ramp.touch_requestable(requestable_peers, now=now)
+            m["ramp_metrics"] = ramp.snapshot()
         if requestable_peers > 0 and m.get("time_to_first_requestable_s") is None:
             m["time_to_first_requestable_s"] = elapsed
             with contextlib.suppress(Exception):
@@ -1154,15 +1172,23 @@ class AsyncTorrentSession:
         total = int(getattr(self.piece_manager, "num_pieces", 0) or 0)
         if verified is None or total <= 0:
             return
-        elapsed = time.monotonic() - float(start)
+        now = time.monotonic()
+        elapsed = now - float(start)
         m = self._peer_discovery_metrics
-        if len(verified) > 0 and m.get("time_to_first_piece_s") is None:
-            m["time_to_first_piece_s"] = elapsed
-            with contextlib.suppress(Exception):
-                get_metrics_collector().record_histogram(
-                    "peer_discovery_time_to_first_piece_s", float(elapsed)
-                )
+        ramp = self._ensure_ramp_metrics()
+        if len(verified) > 0:
+            if ramp is not None:
+                ramp.touch_first_piece(now=now)
+            if m.get("time_to_first_piece_s") is None:
+                m["time_to_first_piece_s"] = elapsed
+                with contextlib.suppress(Exception):
+                    get_metrics_collector().record_histogram(
+                        "peer_discovery_time_to_first_piece_s", float(elapsed)
+                    )
         fraction = len(verified) / total
+        if ramp is not None:
+            ramp.touch_progress(fraction, now=now)
+            m["ramp_metrics"] = ramp.snapshot()
         for pct, key in (
             (10, "time_to_10pct_s"),
             (50, "time_to_50pct_s"),
@@ -11039,6 +11065,19 @@ class AsyncSessionManager:
 
         piece_manager = getattr(torrent, "piece_manager", None)
         pieces_total = int(getattr(piece_manager, "num_pieces", 0) or 0)
+        if pieces_total <= 0 and info_obj is not None:
+            pieces_total = int(getattr(info_obj, "num_pieces", 0) or 0)
+        verified_set = getattr(piece_manager, "verified_pieces", None)
+        if isinstance(verified_set, (set, frozenset, list, tuple)):
+            pieces_completed = len(verified_set)
+        else:
+            raw_completed = (
+                status_payload.get("pieces_completed", 0) if status_payload else 0
+            )
+            pieces_completed = (
+                int(raw_completed) if isinstance(raw_completed, (int, float)) else 0
+            )
+
         metadata_incomplete = bool(
             getattr(piece_manager, "_metadata_incomplete", False)
         )
@@ -11060,21 +11099,40 @@ class AsyncSessionManager:
             metadata_incomplete=metadata_incomplete,
         )
 
+        total_size = int(getattr(info_obj, "total_size", 0) or 0) if info_obj else 0
+        if total_size <= 0 and status_payload:
+            raw_total = status_payload.get("total_size", 0)
+            if isinstance(raw_total, (int, float)):
+                total_size = int(raw_total)
+        if (
+            total_size <= 0
+            and (byte_counters["downloaded"] + byte_counters["left"]) > 0
+            and not metadata_incomplete
+        ):
+            total_size = int(byte_counters["downloaded"] + byte_counters["left"])
+
         cached_peer_count: Optional[int] = None
         if status_payload:
             raw_peer_count = status_payload.get("connected_peers")
             if isinstance(raw_peer_count, (int, float)):
                 cached_peer_count = int(raw_peer_count)
+
         peer_manager = AsyncSessionManager._resolve_torrent_peer_manager(torrent)
-        if cached_peer_count is None and peer_manager is not None:
+        active_peer_objs: Optional[list[Any]] = None
+        if peer_manager is not None:
             get_active = getattr(peer_manager, "get_active_peers", None)
             if callable(get_active):
                 with contextlib.suppress(Exception):
-                    cached_peer_count = len(get_active())
+                    res_peers = get_active()
+                    if isinstance(res_peers, (list, tuple, set)):
+                        active_peer_objs = list(res_peers)
             if cached_peer_count is None:
-                connections = getattr(peer_manager, "connections", None)
-                if isinstance(connections, dict):
-                    cached_peer_count = len(connections)
+                if active_peer_objs is not None:
+                    cached_peer_count = len(active_peer_objs)
+                else:
+                    connections = getattr(peer_manager, "connections", None)
+                    if isinstance(connections, dict):
+                        cached_peer_count = len(connections)
         if cached_peer_count is None:
             peer_state = getattr(torrent, "peers", None)
             if isinstance(peer_state, dict):
@@ -11086,6 +11144,66 @@ class AsyncSessionManager:
                 )
             else:
                 cached_peer_count = len(peer_state) if peer_state else 0
+
+        def _payload_count(key: str) -> int:
+            if not status_payload:
+                return 0
+            val = status_payload.get(key, 0)
+            return int(val) if isinstance(val, (int, float)) else 0
+
+        if active_peer_objs is not None:
+            active_peers_count = len(active_peer_objs)
+            seeds_connected = 0
+            requestable_peers = 0
+            productive_peers = 0
+            for p in active_peer_objs:
+                ps = getattr(p, "peer_state", None)
+                is_seed = bool(
+                    getattr(p, "is_seed", False) is True
+                    or (ps is not None and getattr(ps, "is_seed", False) is True)
+                )
+                if not is_seed and pieces_total > 0:
+                    p_pieces = getattr(ps, "pieces", None) if ps is not None else None
+                    if (
+                        isinstance(p_pieces, (set, frozenset))
+                        and len(p_pieces) >= pieces_total
+                    ):
+                        is_seed = True
+                if is_seed:
+                    seeds_connected += 1
+                choking = getattr(p, "peer_choking", None)
+                if choking is None and ps is not None:
+                    choking = getattr(
+                        ps, "peer_choking", getattr(ps, "is_choked", True)
+                    )
+                if choking is False:
+                    requestable_peers += 1
+                else:
+                    fast = (
+                        getattr(ps, "bep6_allowed_fast_pieces", None)
+                        if ps is not None
+                        else None
+                    )
+                    if isinstance(fast, (set, frozenset)) and len(fast) > 0:
+                        requestable_peers += 1
+                p_stats = getattr(p, "stats", None)
+                stat_rate = (
+                    getattr(p_stats, "download_rate", 0.0)
+                    if p_stats is not None
+                    else 0.0
+                )
+                conn_rate = getattr(p, "download_rate", 0.0)
+                p_rate = max(
+                    float(stat_rate) if isinstance(stat_rate, (int, float)) else 0.0,
+                    float(conn_rate) if isinstance(conn_rate, (int, float)) else 0.0,
+                )
+                if p_rate > 0.0:
+                    productive_peers += 1
+        else:
+            active_peers_count = _payload_count("active_peers")
+            seeds_connected = _payload_count("seeds_connected")
+            requestable_peers = _payload_count("requestable_peers")
+            productive_peers = _payload_count("productive_peers")
 
         download_rate, upload_rate = AsyncSessionManager.live_transfer_rates(
             torrent,
@@ -11100,7 +11218,20 @@ class AsyncSessionManager:
             "downloaded": byte_counters["downloaded"],
             "uploaded": byte_counters["uploaded"],
             "left": byte_counters["left"],
+            "total_size": total_size,
+            "pieces_completed": pieces_completed,
+            "pieces_total": pieces_total,
             "connected_peers": cached_peer_count,
+            "active_peers": active_peers_count,
+            "seeds_connected": seeds_connected,
+            "requestable_peers": requestable_peers,
+            "productive_peers": productive_peers,
+            "is_private": bool(
+                getattr(torrent, "is_private", False) is True
+                or (
+                    status_payload.get("is_private", False) if status_payload else False
+                )
+            ),
             "output_dir": str(getattr(torrent, "output_dir", "") or ""),
             "torrent_file_path": getattr(torrent, "torrent_file_path", None),
             "magnet_uri": getattr(torrent, "magnet_uri", None),
@@ -11241,20 +11372,54 @@ class AsyncSessionManager:
         self._release_lock()
 
     async def _acquire_lock(self, timeout: float = 2.0) -> bool:
-        """Acquire ``self.lock`` with a timeout so IPC handlers never hang forever."""
+        """Acquire ``self.lock`` with a timeout without leaking ownership on race."""
+        acquire_task = asyncio.ensure_future(self.lock.acquire())
         try:
-            await asyncio.wait_for(self.lock.acquire(), timeout=timeout)
-            return True
+            await asyncio.wait_for(asyncio.shield(acquire_task), timeout=timeout)
         except asyncio.TimeoutError:
+            if acquire_task.done():
+                if not acquire_task.cancelled() and acquire_task.exception() is None:
+                    self._lock_owner = asyncio.current_task()
+                    return True
+            else:
+                acquire_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await acquire_task
+                if (
+                    acquire_task.done()
+                    and not acquire_task.cancelled()
+                    and acquire_task.exception() is None
+                ):
+                    self.lock.release()
             self.logger.warning(
                 "Session manager lock acquire timed out after %.1fs",
                 timeout,
             )
             return False
+        except BaseException:
+            if not acquire_task.done():
+                acquire_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await acquire_task
+            if (
+                acquire_task.done()
+                and not acquire_task.cancelled()
+                and acquire_task.exception() is None
+            ):
+                self.lock.release()
+            raise
+        self._lock_owner = asyncio.current_task()
+        return True
 
     def _release_lock(self) -> None:
-        """Release ``self.lock`` when held by the current task."""
-        if self.lock.locked():
+        """Release ``self.lock`` only when held by the current task (or unowned)."""
+        if not self.lock.locked():
+            self._lock_owner = None
+            return
+        owner = getattr(self, "_lock_owner", None)
+        current = asyncio.current_task()
+        if owner is None or owner is current:
+            self._lock_owner = None
             self.lock.release()
 
     async def get_torrent_count_fast(self, timeout: float = 1.0) -> int:

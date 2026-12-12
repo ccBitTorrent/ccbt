@@ -59,7 +59,7 @@ from ccbt.interface.screens.config.torrent_config import (
     PerTorrentConfigMainScreen,
 )
 from ccbt.interface.screens.config.utp import UTPConfigScreen
-from ccbt.interface.bindings import footer_bindings
+from ccbt.interface.bindings import footer_bindings, primary_footer_bindings
 from ccbt.interface.textual_guard import ensure_textual_version, textual_version
 from ccbt.interface.screens.dialogs import AddTorrentScreen, QuickAddTorrentScreen
 from ccbt.interface.screens.monitoring.domains import (
@@ -879,8 +879,9 @@ class TerminalDashboard(App):  # type: ignore[misc]
             global_stats=TerminalDashboard.global_stats,
         )
 
-        # Comprehensive custom footer with all commands including Textual system bindings
-        yield CustomFooter(self.ALL_FOOTER_BINDINGS)
+        # Compact contextual footer (all 33 shortcuts remain active via BINDINGS
+        # and discoverable via F2 Menu / ? Help without crowding 80x24 terminals)
+        yield CustomFooter(primary_footer_bindings())
 
     # All footer bindings - generated from ccbt.interface.bindings (single registry)
     ALL_FOOTER_BINDINGS: ClassVar[list[tuple[str, str, str]]] = footer_bindings()
@@ -912,13 +913,13 @@ class TerminalDashboard(App):  # type: ignore[misc]
         ("?", "help", _("Help")),
         ("ctrl+x", "xet_management", _("Xet")),
         ("ctrl+f", "xet_folder_sync", _("XET Folders")),
-        ("ctrl+i", "ipfs_management", _("IPFS")),
+        ("ctrl+y", "ipfs_management", _("IPFS")),
         ("ctrl+s", "ssl_config", _("SSL Config")),
         ("ctrl+p", "proxy_config", _("Proxy Config")),
         ("ctrl+r", "scrape_results", _("Scrape Results")),
         ("ctrl+n", "nat_management", _("NAT Management")),
         ("ctrl+u", "utp_config", _("uTP Config")),
-        ("ctrl+m", "navigation_menu", _("Menu")),
+        ("f2", "navigation_menu", _("Menu")),
     ]
 
     def _mark_reactive_activity(self) -> None:

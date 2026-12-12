@@ -334,25 +334,19 @@ def setup_logging(
     if "PYTHONUNBUFFERED" not in os.environ:
         os.environ["PYTHONUNBUFFERED"] = "1"
 
-    # Reconfigure stdout to use line buffering (flush after each line)
-    try:
-        # Python 3.7+ supports reconfigure
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(line_buffering=True)  # type: ignore[call-non-callable]
-        # Fallback: wrap stdout in a line-buffered TextIOWrapper
-        elif hasattr(sys.stdout, "buffer"):
-            import io
-
-            sys.stdout = io.TextIOWrapper(
-                sys.stdout.buffer,
-                encoding=sys.stdout.encoding,
-                errors=sys.stdout.errors,
-                newline=sys.stdout.newlines,
-                line_buffering=True,  # CRITICAL: Flush after each line
-            )
-    except Exception:
-        # If reconfiguration fails, continue with default (better than crashing)
-        pass
+    # Reconfigure stdout/stderr for line buffering and safe Unicode handling on
+    # redirected Windows daemon log files (where cp1252 otherwise throws UnicodeEncodeError).
+    for _stream_name in ("stdout", "stderr"):
+        _stream = getattr(sys, _stream_name, None)
+        try:
+            if _stream is not None and hasattr(_stream, "reconfigure"):
+                _is_tty = bool(getattr(_stream, "isatty", lambda: False)())
+                if not _is_tty:
+                    _stream.reconfigure(line_buffering=True, errors="replace")  # type: ignore[call-non-callable]
+                else:
+                    _stream.reconfigure(line_buffering=True)  # type: ignore[call-non-callable]
+        except Exception:
+            pass
 
     # Apply configuration
     logging.config.dictConfig(logging_config)

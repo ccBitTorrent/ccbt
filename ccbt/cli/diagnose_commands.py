@@ -9,7 +9,11 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from ccbt.daemon.diagnostics import collect_diagnostics, summarize_torrent
+from ccbt.daemon.diagnostics import (
+    collect_diagnostics,
+    diagnose_bottlenecks,
+    summarize_torrent,
+)
 from ccbt.daemon.ipc_client import IPCClient
 
 
@@ -92,6 +96,26 @@ def diagnose(info_hash, as_json, log_lines):
     else:
         console.print(f"[bold]NAT[/bold] {nat.get('error', nat)}")
 
+    verdicts = report.get("verdicts")
+    if not isinstance(verdicts, list):
+        verdicts = diagnose_bottlenecks(report)
+    if verdicts:
+        vtable = Table(title="Diagnostic Verdicts")
+        vtable.add_column("Severity")
+        vtable.add_column("Scope", style="cyan")
+        vtable.add_column("Finding")
+        vtable.add_column("Recommended Action")
+        style_map = {"critical": "bold red", "warning": "yellow", "ok": "green"}
+        for v in verdicts:
+            sev = str(v.get("severity", "info"))
+            vtable.add_row(
+                f"[{style_map.get(sev, 'white')}]{sev.upper()}[/{style_map.get(sev, 'white')}]",
+                str(v.get("scope", "")),
+                str(v.get("summary", "")),
+                str(v.get("suggestion", "")),
+            )
+        console.print(vtable)
+
     for entry in report.get("torrents", []):
         s = summarize_torrent(entry)
         table = Table(title=f"{s['name']} [{str(s['info_hash'])[:12]}...]")
@@ -99,6 +123,11 @@ def diagnose(info_hash, as_json, log_lines):
         table.add_column("Value")
         for key in (
             "status",
+            "total_size",
+            "downloaded",
+            "left",
+            "pieces_completed",
+            "pieces_total",
             "connected_peers",
             "active_peers",
             "productive_peers",
