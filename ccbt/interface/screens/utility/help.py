@@ -33,6 +33,7 @@ except ImportError:
     class Vertical:  # type: ignore[no-redef]
         """Vertical layout widget stub."""
 
+
 from rich.panel import Panel
 
 from ccbt.interface.bindings import bindings_by_category
@@ -79,7 +80,10 @@ class HelpScreen(Screen):  # type: ignore[misc]
 
             # Build help content
             _cats = bindings_by_category()
-            _reg = "\n".join(f"{cat}: " + ", ".join(f"{s.key}={s.label}" for s in specs) for cat, specs in _cats.items())
+            _reg = "\n".join(
+                f"{cat}: " + ", ".join(f"{s.key}={s.label}" for s in specs)
+                for cat, specs in _cats.items()
+            )
             help_text = (
                 "[bold]ccBitTorrent Terminal Dashboard Help[/bold]\n\n"
                 "This dashboard provides a comprehensive interface for managing BitTorrent downloads.\n"
@@ -128,7 +132,19 @@ class HelpScreen(Screen):  # type: ignore[misc]
             table.add_row(
                 "Ctrl+X", "Xet Management", "Manage Xet protocol (deduplication)"
             )
-            table.add_row("Ctrl+I", "IPFS Management", "Manage IPFS protocol")
+            table.add_row(
+                "Ctrl+F", "XET Folder Sync", "Manage synced XET workspace folders"
+            )
+            table.add_row(
+                "Ctrl+Shift+S",
+                "XET Share / Tonic",
+                "Share XET folders, links, and allowlists",
+            )
+            table.add_row(
+                "Ctrl+Y",
+                "IPFS Management",
+                "Manage IPFS content, pins, gateways, and peers",
+            )
             table.add_row("Ctrl+S", "SSL Config", "Configure SSL/TLS settings")
             table.add_row("Ctrl+P", "Proxy Config", "Configure proxy settings")
             table.add_row("Ctrl+R", "Scrape Results", "View cached scrape results")
@@ -140,7 +156,7 @@ class HelpScreen(Screen):  # type: ignore[misc]
             # Navigation
             table.add_row("", "", "")
             table.add_row("[bold]Navigation[/bold]", "", "")
-            table.add_row("Ctrl+M", "Navigation Menu", "Open navigation menu")
+            table.add_row("F2", "Navigation Menu", "Open navigation menu")
             table.add_row("↑/↓", "Navigate", "Navigate torrent/peer lists")
             table.add_row("Enter", "Select", "Select torrent or open details")
             table.add_row("Escape", "Back", "Go back or close screen")
@@ -168,4 +184,3 @@ class HelpScreen(Screen):  # type: ignore[misc]
     async def action_quit(self) -> None:  # pragma: no cover
         """Quit the application."""
         self.app.exit()  # type: ignore[attr-defined]
-

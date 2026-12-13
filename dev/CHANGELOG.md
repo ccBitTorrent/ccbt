@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Exciting New Features 🎉
+
+- Ship a full IPFS stack: embedded multiformats blockstore, Kubo HTTP RPC fallback for modern daemons, gateway retrieval with CID verification, directory DAGs, executor/IPC/CLI (`btbt ipfs`), and first-class TUI tabs/screens
+- Add a secure P2P messenger with E2EE envelopes, encrypted attachments over inline/XET/IPFS transports, workspace live-update bridging, relay/inbox support, executor/IPC/CLI (`btbt msg`), and Messenger TUI surfaces
+- Add Hugging Face–compatible and user-configurable XET magic profiles (`hf_default` / `custom_header` / `custom_keyed`) for private workspace isolation while preserving Hub/CAS interop on the default suite
+- Surface XET and IPFS as first-class dashboard insight tabs alongside Torrents, with multi-protocol Quick Add for `.torrent` / magnet / `.tonic` / `tonic?:` / `ipfs://` inputs
+
+### Fixed 🐞
+
+- Register IPFS protocol in session startup and route IPFS CLI through the unified executor so daemon and local modes both work
+- Expose a public `IPFSProtocol.is_operational()` API for callers instead of private member access
+
+### Internal 🔧
+
+- Expand unit/Pilot coverage for IPFS store/protocol/executor/CLI, messenger + XET magic + settings, and TUI inventory parity (`unreachable_exec=0`)
+
 ## [0.3.0] - 2026-11-15
 
 ### Exciting New Features 🎉

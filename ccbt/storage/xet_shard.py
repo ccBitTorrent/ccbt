@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from ccbt.storage.xet_hashing import XetHasher, truncate_hash
+
+if TYPE_CHECKING:
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 SHARD_FILE_VERSION = 2
 SHARD_HEADER_TAG = b"HFRepoMetaData" + bytes(
@@ -135,14 +138,20 @@ class XetShard:
         hmac_key: Optional[bytes] = None,
         creation_timestamp: int = 0,
         expiry_timestamp: int = 0xFFFF_FFFF_FFFF_FFFF,
+        magic_profile: Optional[XetMagicProfile] = None,
     ) -> bytes:
         """Public method."""
         if include_footer and hmac_key is None:
             hmac_key = secrets.token_bytes(32)
         key = hmac_key or bytes(32)
+        header_tag = (
+            magic_profile.shard_header_tag
+            if magic_profile is not None
+            else SHARD_HEADER_TAG
+        )
 
         out = bytearray()
-        out += SHARD_HEADER_TAG
+        out += header_tag
         out += SHARD_FILE_VERSION.to_bytes(8, "little")
         out += (FOOTER_SIZE if include_footer else 0).to_bytes(8, "little")
 
@@ -353,13 +362,24 @@ def build_xorb_info(
     )
 
 
-def parse_shard(data: bytes) -> XetShard:
-    """Parse an MDB shard (with or without footer). Validates bounds."""
+def parse_shard(
+    data: bytes, *, magic_profile: Optional[XetMagicProfile] = None
+) -> XetShard:
+    """Parse an MDB shard (with or without footer). Validates bounds and magic."""
     if len(data) < HEADER_SIZE:
         msg = "shard too short for header"
         raise ValueError(msg)
-    if data[:32] != SHARD_HEADER_TAG:
-        msg = "invalid shard header tag"
+    expected_tag = (
+        magic_profile.shard_header_tag
+        if magic_profile is not None
+        else SHARD_HEADER_TAG
+    )
+    if data[:32] != expected_tag:
+        msg = (
+            f"invalid shard header tag (expected profile {magic_profile.profile_id})"
+            if magic_profile is not None
+            else "invalid shard header tag"
+        )
         raise ValueError(msg)
     version = int.from_bytes(data[32:40], "little")
     if version != SHARD_FILE_VERSION:

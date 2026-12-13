@@ -48,6 +48,7 @@ _SPECS = [
     ("ctrl+x", "xet_management", "Xet", "Protocols"),
     ("ctrl+f", "xet_folder_sync", "XET Folders", "Protocols"),
     ("ctrl+y", "ipfs_management", "IPFS", "Protocols"),
+    ("ctrl+g", "messenger", "Messenger", "Protocols"),
     ("ctrl+s", "ssl_config", "SSL Config", "Protocols"),
     ("ctrl+p", "proxy_config", "Proxy Config", "Protocols"),
     ("ctrl+r", "scrape_results", "Scrape Results", "Protocols"),

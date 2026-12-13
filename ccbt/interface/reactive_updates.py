@@ -98,14 +98,18 @@ class ReactiveUpdateManager:
         def _invalidate_global(event: UpdateEvent) -> None:
             try:
                 from ccbt.daemon.ipc_protocol import EventType
+
                 if hasattr(self._data_provider, "invalidate_on_event"):
-                    self._data_provider.invalidate_on_event(EventType.GLOBAL_STATS_UPDATED)
+                    self._data_provider.invalidate_on_event(
+                        EventType.GLOBAL_STATS_UPDATED
+                    )
             except ImportError:
                 pass
 
         def _invalidate_torrent(event: UpdateEvent) -> None:
             try:
                 from ccbt.daemon.ipc_protocol import EventType
+
                 if hasattr(self._data_provider, "invalidate_on_event"):
                     info_hash = event.data.get("info_hash")
                     self._data_provider.invalidate_on_event(
@@ -118,14 +122,14 @@ class ReactiveUpdateManager:
         def _invalidate_tracker(event: UpdateEvent) -> None:
             try:
                 from ccbt.daemon.ipc_protocol import EventType
+
                 if hasattr(self._data_provider, "invalidate_on_event"):
                     info_hash = event.data.get("info_hash")
                     event_name = event.data.get("event")
                     event_type = (
                         EventType(event_name)
                         if isinstance(event_name, str)
-                        and event_name
-                        in {e.value for e in EventType}
+                        and event_name in {e.value for e in EventType}
                         else EventType.TRACKER_ANNOUNCE_SUCCESS
                     )
                     self._data_provider.invalidate_on_event(
@@ -138,14 +142,14 @@ class ReactiveUpdateManager:
         def _invalidate_metadata(event: UpdateEvent) -> None:
             try:
                 from ccbt.daemon.ipc_protocol import EventType
+
                 if hasattr(self._data_provider, "invalidate_on_event"):
                     info_hash = event.data.get("info_hash")
                     event_name = event.data.get("event")
                     event_type = (
                         EventType(event_name)
                         if isinstance(event_name, str)
-                        and event_name
-                        in {e.value for e in EventType}
+                        and event_name in {e.value for e in EventType}
                         else EventType.METADATA_FETCH_COMPLETED
                     )
                     self._data_provider.invalidate_on_event(
@@ -165,8 +169,7 @@ class ReactiveUpdateManager:
                     event_type = (
                         EventType(event_name)
                         if isinstance(event_name, str)
-                        and event_name
-                        in {e.value for e in EventType}
+                        and event_name in {e.value for e in EventType}
                         else EventType.XET_SYNC_PROGRESS
                     )
                     self._data_provider.invalidate_on_event(event_type, folder_key)
@@ -196,6 +199,25 @@ class ReactiveUpdateManager:
         self.subscribe("metadata_event", _invalidate_metadata)
         self.subscribe("xet_event", _invalidate_xet)
         self.subscribe("media_event", _invalidate_media)
+
+        def _invalidate_ipfs(event: UpdateEvent) -> None:
+            try:
+                from ccbt.daemon.ipc_protocol import EventType
+
+                if hasattr(self._data_provider, "invalidate_on_event"):
+                    cid = event.data.get("cid")
+                    event_name = event.data.get("event")
+                    event_type = (
+                        EventType(event_name)
+                        if isinstance(event_name, str)
+                        and event_name in {e.value for e in EventType}
+                        else EventType.IPFS_CONTENT_ADDED
+                    )
+                    self._data_provider.invalidate_on_event(event_type, cid)
+            except ImportError:
+                pass
+
+        self.subscribe("ipfs_event", _invalidate_ipfs)
 
     async def start(self) -> None:  # pragma: no cover
         """Start the reactive update manager."""
@@ -449,6 +471,9 @@ class ReactiveUpdateManager:
         async def _handle_xet_event(payload: dict[str, Any]) -> None:
             await self.emit("xet_event", payload, UpdatePriority.HIGH)
 
+        async def _handle_ipfs_event(payload: dict[str, Any]) -> None:
+            await self.emit("ipfs_event", payload, UpdatePriority.HIGH)
+
         async def _handle_media_event(payload: dict[str, Any]) -> None:
             await self.emit("media_event", payload, UpdatePriority.HIGH)
 
@@ -462,6 +487,7 @@ class ReactiveUpdateManager:
             adapter.add_adapter_listener("on_tracker_event", _handle_tracker_event)
             adapter.add_adapter_listener("on_metadata_event", _handle_metadata_event)
             adapter.add_adapter_listener("on_xet_event", _handle_xet_event)
+            adapter.add_adapter_listener("on_ipfs_event", _handle_ipfs_event)
             adapter.add_adapter_listener("on_media_event", _handle_media_event)
         else:  # pragma: no cover - backward compat with pre-B.3 adapter doubles
             adapter.on_global_stats = _handle_global_stats
@@ -470,25 +496,5 @@ class ReactiveUpdateManager:
             adapter.on_tracker_event = _handle_tracker_event
             adapter.on_metadata_event = _handle_metadata_event
             adapter.on_xet_event = _handle_xet_event
+            adapter.on_ipfs_event = _handle_ipfs_event
             adapter.on_media_event = _handle_media_event
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

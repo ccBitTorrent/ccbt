@@ -8,6 +8,7 @@ from ccbt.interface.screens.monitoring.disk_analysis import DiskAnalysisScreen
 from ccbt.interface.screens.monitoring.disk_io import DiskIOMetricsScreen
 from ccbt.interface.screens.monitoring.historical import HistoricalTrendsScreen
 from ccbt.interface.screens.monitoring.ipfs import IPFSManagementScreen
+from ccbt.interface.screens.monitoring.messenger import MessengerScreen
 from ccbt.interface.screens.monitoring.metrics_explorer import MetricsExplorerScreen
 from ccbt.interface.screens.monitoring.nat import NATManagementScreen
 from ccbt.interface.screens.monitoring.network import NetworkQualityScreen
@@ -39,6 +40,7 @@ __all__ = [
     "DiskIOMetricsScreen",
     "HistoricalTrendsScreen",
     "IPFSManagementScreen",
+    "MessengerScreen",
     "MetricsExplorerScreen",
     "NATManagementScreen",
     "NetworkQualityScreen",

@@ -39,8 +39,9 @@ CLI_SHORT_FLAG_EXCEPTIONS: frozenset[str] = frozenset(
         "--metrics-interval",
         "--prefer-v2",
         "--v2-only",
-        # Secrets: avoid guessable short for passwords
+        # Secrets: avoid guessable short for passwords / bearer tokens
         "--pass",
+        "--token",
         # Verbose count aliases (parent already uses ``-v`` / ``-vv`` style)
         "--vv",
         "--vvv",

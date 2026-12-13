@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Optional
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from ccbt.storage.xet_magic import XetMagicProfile
+
 from ccbt.storage.xet_chunking import GearhashChunker
 
 try:
@@ -216,15 +218,28 @@ class XetHasher:
         return XetHasher.normalize_hash_algorithm(algorithm)
 
     @staticmethod
-    def compute_chunk_hash(chunk_data: bytes, algorithm: Optional[str] = None) -> bytes:
-        """BLAKE3 keyed (DATA_KEY) hash of chunk bytes."""
+    def compute_chunk_hash(
+        chunk_data: bytes,
+        algorithm: Optional[str] = None,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> bytes:
+        """BLAKE3 keyed (DATA_KEY or custom profile data_key) hash of chunk bytes."""
         XetHasher.normalize_hash_algorithm(algorithm)
-        return _keyed(chunk_data, DATA_KEY)
+        key = magic_profile.data_key if magic_profile is not None else DATA_KEY
+        return _keyed(chunk_data, key)
 
     @staticmethod
-    def compute_internal_node_hash(data: bytes) -> bytes:
+    def compute_internal_node_hash(
+        data: bytes, *, magic_profile: Optional[XetMagicProfile] = None
+    ) -> bytes:
         """Public method."""
-        return _keyed(data, INTERNAL_NODE_KEY)
+        key = (
+            magic_profile.internal_node_key
+            if magic_profile is not None
+            else INTERNAL_NODE_KEY
+        )
+        return _keyed(data, key)
 
     @staticmethod
     def hmac_hash(hash_bytes: bytes, key: bytes) -> bytes:
@@ -235,9 +250,18 @@ class XetHasher:
         return _keyed(hash_bytes, key)
 
     @staticmethod
-    def _merged_hash_of_sequence(pairs: list[tuple[bytes, int]]) -> tuple[bytes, int]:
+    def _merged_hash_of_sequence(
+        pairs: list[tuple[bytes, int]],
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> tuple[bytes, int]:
         buf = "".join(f"{hash_to_hex(h)} : {size}\n" for h, size in pairs)
-        return _keyed(buf.encode(), INTERNAL_NODE_KEY), sum(s for _, s in pairs)
+        node_key = (
+            magic_profile.internal_node_key
+            if magic_profile is not None
+            else INTERNAL_NODE_KEY
+        )
+        return _keyed(buf.encode(), node_key), sum(s for _, s in pairs)
 
     @staticmethod
     def _next_merge_cut(pairs: list[tuple[bytes, int]]) -> int:
@@ -251,7 +275,11 @@ class XetHasher:
         return end
 
     @staticmethod
-    def aggregated_hash(pairs: list[tuple[bytes, int]]) -> bytes:
+    def aggregated_hash(
+        pairs: list[tuple[bytes, int]],
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> bytes:
         """Aggregated Merkle root over ordered (chunk_hash, size) pairs."""
         if not pairs:
             return bytes(32)
@@ -261,33 +289,54 @@ class XetHasher:
             idx = 0
             while idx < len(hv):
                 cut = idx + XetHasher._next_merge_cut(hv[idx:])
-                nxt.append(XetHasher._merged_hash_of_sequence(hv[idx:cut]))
+                nxt.append(
+                    XetHasher._merged_hash_of_sequence(
+                        hv[idx:cut], magic_profile=magic_profile
+                    )
+                )
                 idx = cut
             hv = nxt
         return hv[0][0]
 
     @staticmethod
     def compute_xorb_hash(
-        chunks: list[tuple[bytes, int]], algorithm: Optional[str] = None
+        chunks: list[tuple[bytes, int]],
+        algorithm: Optional[str] = None,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
     ) -> bytes:
         """Xorb hash: aggregated root over its (chunk_hash, size) list."""
         XetHasher.normalize_hash_algorithm(algorithm)
-        return XetHasher.aggregated_hash(list(chunks))
+        return XetHasher.aggregated_hash(list(chunks), magic_profile=magic_profile)
 
     @staticmethod
     def compute_file_hash(
-        chunks: list[tuple[bytes, int]], algorithm: Optional[str] = None
+        chunks: list[tuple[bytes, int]],
+        algorithm: Optional[str] = None,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
     ) -> bytes:
-        """File hash: aggregated root rehashed with the zero key."""
+        """File hash: aggregated root rehashed with the zero (or custom file) key."""
         XetHasher.normalize_hash_algorithm(algorithm)
         if not chunks:
             return bytes(32)
-        return _keyed(XetHasher.aggregated_hash(list(chunks)), ZERO_KEY)
+        file_key = magic_profile.file_key if magic_profile is not None else ZERO_KEY
+        return _keyed(
+            XetHasher.aggregated_hash(list(chunks), magic_profile=magic_profile),
+            file_key,
+        )
 
     @staticmethod
-    def compute_range_hash(chunk_hashes: list[bytes]) -> bytes:
+    def compute_range_hash(
+        chunk_hashes: list[bytes], *, magic_profile: Optional[XetMagicProfile] = None
+    ) -> bytes:
         """Term verification hash over concatenated raw chunk hashes."""
-        return _keyed(b"".join(chunk_hashes), VERIFICATION_KEY)
+        vkey = (
+            magic_profile.verification_key
+            if magic_profile is not None
+            else VERIFICATION_KEY
+        )
+        return _keyed(b"".join(chunk_hashes), vkey)
 
     @staticmethod
     def build_merkle_tree(
@@ -327,13 +376,19 @@ class XetHasher:
 
     @staticmethod
     def verify_chunk_hash(
-        chunk_data: bytes, expected_hash: bytes, algorithm: Optional[str] = None
+        chunk_data: bytes,
+        expected_hash: bytes,
+        algorithm: Optional[str] = None,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
     ) -> bool:
         """Public method."""
         if len(expected_hash) != XetHasher.HASH_SIZE:
             return False
         return (
-            XetHasher.compute_chunk_hash(chunk_data, algorithm=algorithm)
+            XetHasher.compute_chunk_hash(
+                chunk_data, algorithm=algorithm, magic_profile=magic_profile
+            )
             == expected_hash
         )
 

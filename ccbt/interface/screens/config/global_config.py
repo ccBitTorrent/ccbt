@@ -62,6 +62,7 @@ else:
             def __set__(self, instance: Any, value: Any) -> None:
                 instance.__dict__[self._name] = value
 
+
 if TYPE_CHECKING:
     from ccbt.session.session import AsyncSessionManager
 else:
@@ -125,6 +126,11 @@ class GlobalConfigMainScreen(GlobalConfigScreen):  # type: ignore[misc]
                 "File attributes (BEP 47: symlinks, executable, hidden)",
             ),
             ("disk.xet", "Xet protocol (content-defined chunking) settings"),
+            ("xet_sync", "XET folder synchronization & workspace discovery settings"),
+            (
+                "messenger",
+                "Secure P2P messenger, blind relay, and offline inbox settings",
+            ),
             ("strategy", "Piece selection strategy configuration"),
             ("discovery", "Peer discovery (DHT, PEX, trackers)"),
             ("observability", "Logging, metrics, and tracing"),
@@ -826,7 +832,9 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
 
                     self.data_bind(system_metrics=TerminalDashboard.system_metrics)  # type: ignore[attr-defined]
                 except Exception as bind_exc:
-                    self.logger.debug("GlobalConfigDetailScreen data_bind skipped: %s", bind_exc)
+                    self.logger.debug(
+                        "GlobalConfigDetailScreen data_bind skipped: %s", bind_exc
+                    )
             except Exception as e:
                 self.logger.debug("Could not refresh metrics: %s", e)
                 # Metrics are optional, don't crash if they fail
@@ -1142,7 +1150,11 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
             if provider:
                 stats = await provider.get_global_stats()
                 torrents_list = await provider.list_torrents()
-                all_status = {t.get("info_hash") or t.get("info_hash_hex", ""): t for t in torrents_list if t.get("info_hash") or t.get("info_hash_hex")}
+                all_status = {
+                    t.get("info_hash") or t.get("info_hash_hex", ""): t
+                    for t in torrents_list
+                    if t.get("info_hash") or t.get("info_hash_hex")
+                }
             else:
                 stats = await self.session.get_global_stats()
                 all_status = await self.session.get_status()
@@ -1179,10 +1191,12 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
                 :10
             ]:  # Limit to first 10 torrents to avoid blocking
                 try:
-                    get_peers = provider.get_torrent_peers(ih) if provider else self.session.get_peers_for_torrent(ih)
-                    task = asyncio.create_task(
-                        asyncio.wait_for(get_peers, timeout=1.0)
+                    get_peers = (
+                        provider.get_torrent_peers(ih)
+                        if provider
+                        else self.session.get_peers_for_torrent(ih)
                     )
+                    task = asyncio.create_task(asyncio.wait_for(get_peers, timeout=1.0))
                     peer_count_tasks.append(task)
                 except Exception:
                     pass
@@ -1440,12 +1454,24 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
             provider = getattr(self, "_data_provider", None)
             try:
                 if provider:
-                    stats = await asyncio.wait_for(provider.get_global_stats(), timeout=2.0)
-                    torrents_list = await asyncio.wait_for(provider.list_torrents(), timeout=2.0)
-                    all_status = {t.get("info_hash") or t.get("info_hash_hex", ""): t for t in torrents_list if t.get("info_hash") or t.get("info_hash_hex")}
+                    stats = await asyncio.wait_for(
+                        provider.get_global_stats(), timeout=2.0
+                    )
+                    torrents_list = await asyncio.wait_for(
+                        provider.list_torrents(), timeout=2.0
+                    )
+                    all_status = {
+                        t.get("info_hash") or t.get("info_hash_hex", ""): t
+                        for t in torrents_list
+                        if t.get("info_hash") or t.get("info_hash_hex")
+                    }
                 else:
-                    stats = await asyncio.wait_for(self.session.get_global_stats(), timeout=2.0)
-                    all_status = await asyncio.wait_for(self.session.get_status(), timeout=2.0)
+                    stats = await asyncio.wait_for(
+                        self.session.get_global_stats(), timeout=2.0
+                    )
+                    all_status = await asyncio.wait_for(
+                        self.session.get_status(), timeout=2.0
+                    )
             except (asyncio.TimeoutError, Exception):
                 widget.update("")
                 return
@@ -1483,10 +1509,12 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
                 :10
             ]:  # Limit to first 10 torrents to avoid blocking
                 try:
-                    get_peers = provider.get_torrent_peers(ih) if provider else self.session.get_peers_for_torrent(ih)
-                    task = asyncio.create_task(
-                        asyncio.wait_for(get_peers, timeout=1.0)
+                    get_peers = (
+                        provider.get_torrent_peers(ih)
+                        if provider
+                        else self.session.get_peers_for_torrent(ih)
                     )
+                    task = asyncio.create_task(asyncio.wait_for(get_peers, timeout=1.0))
                     peer_count_tasks.append(task)
                 except Exception:
                     pass
@@ -1597,4 +1625,3 @@ class GlobalConfigDetailScreen(GlobalConfigScreen):  # type: ignore[misc]
         except Exception as e:
             logger.debug(f"Error displaying comprehensive discovery metrics: {e}")
             await self._display_tracker_metrics(widget)
-

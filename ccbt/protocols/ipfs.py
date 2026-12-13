@@ -1,38 +1,28 @@
 """IPFS protocol implementation.
 
-from __future__ import annotations
-
-Provides IPFS integration for content-addressed storage
-and hybrid BitTorrent/IPFS mode.
+Provides IPFS integration for content-addressed storage, Kubo HTTP RPC,
+embedded local multiformats blockstore + HTTP gateway retrieval, and
+hybrid BitTorrent/IPFS mode.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
-from typing import Any, Callable, Optional, TypeVar
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Union
 
+import aiohttp
 import ipfshttpclient
 import multiaddr
-
-# Compatibility shim for asyncio.to_thread (Python 3.9+)
-if hasattr(asyncio, "to_thread"):
-    to_thread = asyncio.to_thread  # type: ignore[assignment]
-else:
-    # Fallback for Python 3.8
-    T = TypeVar("T")  # pragma: no cover - Python 3.8 compatibility
-
-    async def to_thread(  # type: ignore[no-redef]
-        func: Callable[..., T], *args: Any, **kwargs: Any
-    ) -> T:  # pragma: no cover - Python 3.8 compatibility shim, not testable in 3.9+
-        """Compatibility wrapper for asyncio.to_thread."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
-
 
 from ccbt.models import PeerInfo, TorrentInfo
 from ccbt.protocols.base import (
@@ -41,7 +31,228 @@ from ccbt.protocols.base import (
     ProtocolState,
     ProtocolType,
 )
+from ccbt.storage.ipfs_store import (
+    IPFSBlockStore,
+    is_valid_cid,
+    parse_ipfs_ref,
+    verify_cid_bytes,
+)
+from ccbt.utils.compat import to_thread_compat as to_thread
 from ccbt.utils.events import Event, EventType, emit_event
+
+
+def _validate_http_rpc_url(url: str) -> None:
+    """Ensure RPC/gateway URL uses http or https scheme."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        msg = f"Unsupported IPFS HTTP URL scheme: {parsed.scheme!r}"
+        raise ValueError(msg)
+
+
+class _KuboSubNamespace:
+    """Helper namespace for Kubo HTTP RPC subcommands."""
+
+    def __init__(self, rpc: _KuboHttpRpcClient) -> None:
+        self._rpc = rpc
+
+
+class _KuboPinNamespace(_KuboSubNamespace):
+    def add(self, cid: str) -> dict[str, Any]:
+        return self._rpc.post_json("pin/add", arg=cid)
+
+    def rm(self, cid: str) -> dict[str, Any]:
+        return self._rpc.post_json("pin/rm", arg=cid)
+
+
+class _KuboSwarmNamespace(_KuboSubNamespace):
+    def connect(self, addr: str) -> dict[str, Any]:
+        return self._rpc.post_json("swarm/connect", arg=addr)
+
+    def disconnect(self, addr: str) -> dict[str, Any]:
+        return self._rpc.post_json("swarm/disconnect", arg=addr)
+
+    def peers(self) -> list[dict[str, Any]]:
+        res = self._rpc.post_json("swarm/peers")
+        peers = res.get("Peers", [])
+        return peers if isinstance(peers, list) else []
+
+
+class _KuboObjectPatchNamespace(_KuboSubNamespace):
+    def add_link(self, root: str, name: str, ref: str) -> dict[str, Any]:
+        return self._rpc.post_json("object/patch/add-link", args=[root, name, ref])
+
+
+class _KuboObjectNamespace(_KuboSubNamespace):
+    def __init__(self, rpc: _KuboHttpRpcClient) -> None:
+        super().__init__(rpc)
+        self.patch = _KuboObjectPatchNamespace(rpc)
+
+    def stat(self, cid: str) -> dict[str, Any]:
+        return self._rpc.post_json("object/stat", arg=cid)
+
+    def get(self, cid: str) -> dict[str, Any]:
+        return self._rpc.post_json("object/get", arg=cid)
+
+    def new(self, template: str = "unixfs-dir") -> dict[str, Any]:
+        return self._rpc.post_json("object/new", arg=template)
+
+
+class _KuboDhtNamespace(_KuboSubNamespace):
+    def findprovs(self, cid: str) -> list[dict[str, Any]]:
+        raw = self._rpc.post_raw("dht/findprovs", arg=cid)
+        items: list[dict[str, Any]] = []
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            line_str = line.strip()
+            if not line_str:
+                continue
+            try:
+                obj = json.loads(line_str)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                if obj.get("Responses") and isinstance(obj["Responses"], list):
+                    items.extend(r for r in obj["Responses"] if isinstance(r, dict))
+                elif obj.get("ID"):
+                    items.append(obj)
+        return items
+
+
+class _KuboPubsubNamespace(_KuboSubNamespace):
+    def publish(self, topic: str, data: bytes) -> None:
+        self._rpc.post_multipart("pubsub/publish", field_bytes=data, arg=topic)
+
+    def subscribe(self, _topic: str) -> list[dict[str, Any]]:
+        return []
+
+
+class _KuboHttpRpcClient:
+    """Version-independent Kubo ``/api/v0`` HTTP RPC fallback client.
+
+    ``ipfshttpclient 0.8.0a2`` rejects Kubo >= 0.14 with ``VersionMismatch``.
+    This lightweight adapter exposes the subset of methods used by ``IPFSProtocol``.
+    """
+
+    def __init__(self, api_url: str, timeout: float = 30.0) -> None:
+        base = api_url.rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            # Convert multiaddr like /ip4/127.0.0.1/tcp/5001 to http://127.0.0.1:5001
+            addr = multiaddr.Multiaddr(base)
+            host = "127.0.0.1"
+            port = 5001
+            scheme = "http"
+            for proto in addr.protocols():
+                if proto.name in ("ip4", "ip6", "dns", "dns4", "dns6"):
+                    host = str(addr.value_for_protocol(proto.code))
+                elif proto.name == "tcp":
+                    port = int(addr.value_for_protocol(proto.code))
+                elif proto.name == "https":
+                    scheme = "https"
+            base = f"{scheme}://{host}:{port}"
+        _validate_http_rpc_url(base)
+        self.base_url = f"{base}/api/v0"
+        self.timeout = float(timeout)
+        self.pin = _KuboPinNamespace(self)
+        self.swarm = _KuboSwarmNamespace(self)
+        self.object = _KuboObjectNamespace(self)
+        self.dht = _KuboDhtNamespace(self)
+        self.pubsub = _KuboPubsubNamespace(self)
+
+    def _build_url(
+        self,
+        endpoint: str,
+        *,
+        arg: Optional[str] = None,
+        args: Optional[list[str]] = None,
+        extra_params: Optional[dict[str, str]] = None,
+    ) -> str:
+        query_pairs: list[tuple[str, str]] = []
+        if arg is not None:
+            query_pairs.append(("arg", arg))
+        if args:
+            query_pairs.extend(("arg", item) for item in args)
+        if extra_params:
+            query_pairs.extend(extra_params.items())
+        qs = urllib.parse.urlencode(query_pairs)
+        url = f"{self.base_url}/{endpoint.lstrip('/')}"
+        if qs:
+            url = f"{url}?{qs}"
+        _validate_http_rpc_url(url)
+        return url
+
+    def post_raw(
+        self,
+        endpoint: str,
+        *,
+        arg: Optional[str] = None,
+        args: Optional[list[str]] = None,
+        extra_params: Optional[dict[str, str]] = None,
+    ) -> bytes:
+        url = self._build_url(endpoint, arg=arg, args=args, extra_params=extra_params)
+        req = urllib.request.Request(url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
+            return resp.read()
+
+    def post_json(
+        self,
+        endpoint: str,
+        *,
+        arg: Optional[str] = None,
+        args: Optional[list[str]] = None,
+        extra_params: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        raw = self.post_raw(endpoint, arg=arg, args=args, extra_params=extra_params)
+        if not raw:
+            return {}
+        first_line = raw.decode("utf-8", errors="replace").strip().splitlines()[0]
+        parsed = json.loads(first_line)
+        return parsed if isinstance(parsed, dict) else {"Result": parsed}
+
+    def post_multipart(
+        self,
+        endpoint: str,
+        *,
+        field_bytes: bytes,
+        arg: Optional[str] = None,
+        extra_params: Optional[dict[str, str]] = None,
+    ) -> bytes:
+        boundary = f"----ccbtipfs{int(time.time() * 1000)}"
+        body = (
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; filename="data"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode()
+            + field_bytes
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        url = self._build_url(endpoint, arg=arg, extra_params=extra_params)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
+            return resp.read()
+
+    def id(self) -> dict[str, Any]:
+        return self.post_json("id")
+
+    def add_bytes(self, data: bytes, cid_version: int = 1) -> str:
+        raw = self.post_multipart(
+            "add",
+            field_bytes=data,
+            extra_params={"cid-version": str(cid_version), "quiet": "true"},
+        )
+        first_line = raw.decode("utf-8", errors="replace").strip().splitlines()[-1]
+        parsed = json.loads(first_line)
+        return str(parsed.get("Hash", ""))
+
+    def cat(self, cid: str) -> bytes:
+        return self.post_raw("cat", arg=cid)
+
+    def close(self) -> None:
+        return None
 
 
 @dataclass
@@ -65,16 +276,28 @@ class IPFSContent:
     blocks: list[str]
     links: list[dict[str, Any]]
     last_accessed: float = 0.0
+    name: str = ""
+    is_dir: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 class IPFSProtocol(Protocol):
     """IPFS protocol implementation."""
 
-    def __init__(self, session_manager: Optional[Any] = None):
+    def __init__(
+        self,
+        session_manager: Optional[Any] = None,
+        *,
+        enable_local_fallback: bool = False,
+        store_path: Optional[Union[str, Path]] = None,
+    ):
         """Initialize IPFS protocol.
 
         Args:
             session_manager: Optional session manager reference for accessing shared components
+            enable_local_fallback: Enable embedded multiformats blockstore + HTTP gateway
+                fallback when no external Kubo RPC daemon is reachable
+            store_path: Optional path for persistent local blockstore
 
         """
         super().__init__(ProtocolType.IPFS)
@@ -101,6 +324,7 @@ class IPFSProtocol(Protocol):
         # IPFS configuration
         self.ipfs_gateway_urls: list[str] = [
             "https://ipfs.io/ipfs/",
+            "https://dweb.link/ipfs/",
             "https://gateway.pinata.cloud/ipfs/",
             "https://cloudflare-ipfs.com/ipfs/",
         ]
@@ -116,10 +340,24 @@ class IPFSProtocol(Protocol):
         ]
 
         # IPFS client and connection state
-        self._ipfs_client: Optional[ipfshttpclient.Client] = None
+        self._ipfs_client: Optional[Any] = None
         self._ipfs_connected: bool = False
         self._connection_retries: int = 0
         self._last_connection_attempt: float = 0.0
+        self._node_id: str = ""
+
+        # Embedded local multiformats blockstore + HTTP gateway fallback state
+        self._enable_local_fallback: bool = enable_local_fallback
+        self._local_active: bool = False
+        self._mode: str = "disconnected"
+        self._local_store: Optional[IPFSBlockStore] = None
+        if store_path is not None or enable_local_fallback:
+            resolved_store = (
+                Path(store_path)
+                if store_path is not None
+                else Path(".ccbt") / "ipfs_store"
+            )
+            self._init_local_store(resolved_store)
 
         # Message handling
         self._message_queue: dict[str, list[bytes]] = {}
@@ -127,12 +365,76 @@ class IPFSProtocol(Protocol):
         self._message_buffers: dict[str, bytes] = {}
 
         # Content tracking
-        self._pinned_cids: set[str] = set()
+        self._pinned_cids: set[str] = (
+            self._local_store.pinned_cids() if self._local_store else set()
+        )
         self._discovery_cache: dict[str, tuple[list[str], float]] = {}
         self._content_stats_cache: dict[str, tuple[dict[str, Any], float]] = {}
 
         # Logger
         self.logger = logging.getLogger(__name__)
+
+    def _init_local_store(self, store_path: Path) -> None:
+        """Initialize persistent local blockstore and hydrate tracked content."""
+        try:
+            self._local_store = IPFSBlockStore(store_path)
+            self._pinned_cids = self._local_store.pinned_cids()
+            for entry in self._local_store.list_entries():
+                cid = str(entry.get("cid", ""))
+                if not cid:
+                    continue
+                self.ipfs_content[cid] = IPFSContent(
+                    cid=cid,
+                    size=int(entry.get("size", 0)),
+                    blocks=list(entry.get("blocks", [])),
+                    links=list(entry.get("links", [])),
+                    last_accessed=float(entry.get("last_accessed", 0.0)),
+                    name=str(entry.get("name", "")),
+                    is_dir=bool(entry.get("is_dir", False)),
+                )
+        except Exception as e:
+            self.logger.warning(
+                "Failed to initialize local IPFS store at %s: %s", store_path, e
+            )
+
+    def configure_from_config(
+        self,
+        config: Any,
+        *,
+        store_path: Optional[Union[str, Path]] = None,
+    ) -> None:
+        """Apply ``Config`` / ``IPFSConfig`` settings onto this protocol instance."""
+        self.config = config
+        ipfs_cfg = getattr(config, "ipfs", config)
+        if ipfs_cfg is not None:
+            api_url = getattr(ipfs_cfg, "api_url", None)
+            if api_url:
+                self.ipfs_api_url = str(api_url)
+            gateways = getattr(ipfs_cfg, "gateway_urls", None)
+            if isinstance(gateways, list) and gateways:
+                self.ipfs_gateway_urls = [str(u) for u in gateways if u]
+        if store_path is not None:
+            self._init_local_store(Path(store_path))
+        elif self._local_store is None and self._enable_local_fallback:
+            disk_cfg = getattr(config, "disk", None)
+            dl_dir = (
+                getattr(disk_cfg, "download_dir", None)
+                or getattr(disk_cfg, "download_path", None)
+                or "."
+            )
+            self._init_local_store(Path(str(dl_dir)) / ".ipfs_store")
+
+    def is_operational(self) -> bool:
+        """Return True when either Kubo RPC daemon or embedded fallback is active."""
+        return (self._ipfs_connected and self._ipfs_client is not None) or (
+            self._enable_local_fallback
+            and self._local_active
+            and self._local_store is not None
+        )
+
+    def _is_operational(self) -> bool:
+        """Backward-compatible private alias for :meth:`is_operational`."""
+        return self.is_operational()
 
     async def start(self) -> None:
         """Start IPFS protocol."""
@@ -140,6 +442,7 @@ class IPFSProtocol(Protocol):
             # Connect to IPFS network
             await self._connect_to_ipfs_network()
 
+            self._mode = "daemon"
             # Set state to connected
             self.set_state(ProtocolState.CONNECTED)
 
@@ -149,20 +452,90 @@ class IPFSProtocol(Protocol):
                     event_type=EventType.PROTOCOL_STARTED.value,
                     data={
                         "protocol_type": "ipfs",
+                        "mode": self._mode,
                         "timestamp": time.time(),
                     },
                 ),
             )
 
         except Exception:  # pragma: no cover - Exception re-raise
+            if self._enable_local_fallback and self._local_store is not None:
+                self._local_active = True
+                self._mode = "embedded_gateway"
+                self.set_state(ProtocolState.CONNECTED)
+                self.logger.info(
+                    "External IPFS daemon unavailable at %s; running in embedded blockstore + HTTP gateway mode",
+                    self.ipfs_api_url,
+                )
+                await emit_event(
+                    Event(
+                        event_type=EventType.PROTOCOL_STARTED.value,
+                        data={
+                            "protocol_type": "ipfs",
+                            "mode": self._mode,
+                            "timestamp": time.time(),
+                        },
+                    ),
+                )
+                return
             self.set_state(ProtocolState.ERROR)
             raise
+
+    def activate_embedded(self) -> None:
+        """Activate embedded local blockstore + HTTP gateway mode without blocking on RPC."""
+        self._enable_local_fallback = True
+        if self._local_store is None:
+            disk_cfg = getattr(self.config, "disk", None)
+            dl_dir = (
+                getattr(disk_cfg, "download_dir", None)
+                or getattr(disk_cfg, "download_path", None)
+                or ".ccbt"
+            )
+            self._init_local_store(Path(str(dl_dir)) / ".ipfs_store")
+        self._local_active = True
+        if not self._ipfs_connected:
+            self._mode = "embedded_gateway"
+        self.set_state(ProtocolState.CONNECTED)
+
+    async def start_managed(self, probe_timeout: float = 1.5) -> str:
+        """Start IPFS in managed session mode with fast Kubo probe & embedded fallback."""
+        self._enable_local_fallback = True
+        if self._local_store is None:
+            self._init_local_store(Path(".ccbt") / "ipfs_store")
+        try:
+            await self._connect_to_ipfs_network(timeout_override=probe_timeout)
+            self._local_active = True
+            self._mode = "daemon"
+            self.set_state(ProtocolState.CONNECTED)
+        except Exception:
+            self._ipfs_connected = False
+            self._ipfs_client = None
+            self._local_active = True
+            self._mode = "embedded_gateway"
+            self.set_state(ProtocolState.CONNECTED)
+            self.logger.info(
+                "IPFS initialized in embedded local + HTTP gateway mode (daemon not detected at %s)",
+                self.ipfs_api_url,
+            )
+        await emit_event(
+            Event(
+                event_type=EventType.PROTOCOL_STARTED.value,
+                data={
+                    "protocol_type": "ipfs",
+                    "mode": self._mode,
+                    "timestamp": time.time(),
+                },
+            ),
+        )
+        return self._mode
 
     async def stop(self) -> None:
         """Stop IPFS protocol."""
         try:
             # Disconnect from IPFS network
             await self._disconnect_from_ipfs_network()
+            self._local_active = False
+            self._mode = "disconnected"
 
             # Set state to disconnected
             self.set_state(ProtocolState.DISCONNECTED)
@@ -182,18 +555,35 @@ class IPFSProtocol(Protocol):
             self.set_state(ProtocolState.ERROR)
             raise
 
-    async def _connect_to_ipfs_network(self) -> None:
+    async def _connect_to_ipfs_network(
+        self, timeout_override: Optional[float] = None
+    ) -> None:
         """Connect to IPFS network."""
         api_url = self.ipfs_api_url
-        timeout = 30  # Default timeout in seconds
+        cfg_timeout = getattr(
+            getattr(self.config, "ipfs", None), "connection_timeout", 30
+        )
+        timeout = (
+            float(timeout_override)
+            if timeout_override is not None
+            else int(cfg_timeout or 30)
+        )
 
         self._last_connection_attempt = time.time()
 
         try:
-            # Connect to IPFS daemon
-            self._ipfs_client = await to_thread(
-                ipfshttpclient.connect, api_url, timeout=timeout
-            )
+            # Connect to IPFS daemon via ipfshttpclient first, falling back to
+            # direct Kubo /api/v0 HTTP RPC if ipfshttpclient rejects modern Kubo versions
+            try:
+                self._ipfs_client = await to_thread(
+                    ipfshttpclient.connect, api_url, timeout=timeout
+                )
+            except ipfshttpclient.exceptions.VersionMismatch:
+                self.logger.info(
+                    "ipfshttpclient version mismatch for %s; using Kubo HTTP RPC v0 client",
+                    api_url,
+                )
+                self._ipfs_client = _KuboHttpRpcClient(api_url, timeout=timeout)
 
             # Verify connection by getting node ID
             node_id = await to_thread(self._ipfs_client.id)
@@ -203,6 +593,7 @@ class IPFSProtocol(Protocol):
 
             self._ipfs_connected = True
             self._connection_retries = 0
+            self._node_id = str(node_id.get("ID", ""))
             self.logger.info("Connected to IPFS daemon at %s", api_url)
 
             # Emit peer discovered event (our own node)
@@ -218,24 +609,29 @@ class IPFSProtocol(Protocol):
                     ),
                 )
 
-        except ipfshttpclient.exceptions.ConnectionError as e:
+        except (ipfshttpclient.exceptions.ConnectionError, urllib.error.URLError) as e:
             self._ipfs_connected = False
             self._connection_retries += 1
-            self.logger.exception("Failed to connect to IPFS daemon at %s", api_url)
+            if timeout_override is None:
+                self.logger.exception("Failed to connect to IPFS daemon at %s", api_url)
             msg = f"IPFS daemon unavailable at {api_url}"
             raise ConnectionError(msg) from e
 
-        except ipfshttpclient.exceptions.TimeoutError as e:
+        except (ipfshttpclient.exceptions.TimeoutError, TimeoutError) as e:
             self._ipfs_connected = False
             self._connection_retries += 1
-            self.logger.exception("Timeout connecting to IPFS daemon at %s", api_url)
+            if timeout_override is None:
+                self.logger.exception(
+                    "Timeout connecting to IPFS daemon at %s", api_url
+                )
             msg = f"IPFS daemon connection timeout at {api_url}"
             raise TimeoutError(msg) from e
 
         except Exception:  # pragma: no cover - Generic exception handler
             self._ipfs_connected = False
             self._connection_retries += 1
-            self.logger.exception("Unexpected error connecting to IPFS daemon")
+            if timeout_override is None:
+                self.logger.exception("Unexpected error connecting to IPFS daemon")
             raise
 
     async def _disconnect_from_ipfs_network(self) -> None:
@@ -1413,9 +1809,48 @@ class IPFSProtocol(Protocol):
         ]
         return (blocks, links)
 
-    async def add_content(self, data: bytes) -> str:
+    async def add_content(self, data: bytes, *, pin: Optional[bool] = None) -> str:
         """Add content to IPFS and return CID."""
         if not self._ipfs_connected or self._ipfs_client is None:
+            if (
+                self._enable_local_fallback
+                and self._local_active
+                and self._local_store is not None
+            ):
+                auto_pin = (
+                    bool(pin)
+                    if pin is not None
+                    else bool(
+                        self.config
+                        and hasattr(self.config, "ipfs")
+                        and getattr(self.config.ipfs, "enable_pinning", False)
+                    )
+                )
+                record = await to_thread(
+                    self._local_store.put_bytes, data, pin=auto_pin
+                )
+                cid = str(record["cid"])
+                self.ipfs_content[cid] = IPFSContent(
+                    cid=cid,
+                    size=len(data),
+                    blocks=list(record.get("blocks", [])),
+                    links=list(record.get("links", [])),
+                    last_accessed=time.time(),
+                )
+                if auto_pin:
+                    self._pinned_cids.add(cid)
+                await emit_event(
+                    Event(
+                        event_type=EventType.IPFS_CONTENT_ADDED.value,
+                        data={
+                            "cid": cid,
+                            "size": len(data),
+                            "timestamp": time.time(),
+                        },
+                    ),
+                )
+                return cid
+
             self.logger.error("IPFS daemon not connected, cannot add content")
             return ""
 
@@ -1436,8 +1871,12 @@ class IPFSProtocol(Protocol):
                 msg = "IPFS daemon returned empty CID"
                 raise ValueError(msg)
 
-            # Pin content if enabled (handled by add_bytes with pin parameter if needed)
-            # For now, we track it separately
+            if self._local_store is not None:
+                await to_thread(
+                    self._local_store.put_raw_block,
+                    data,
+                    cid_override=cid,
+                )
 
             blocks, links = await self._extract_blocks_and_links(cid)
             ipfs_content = IPFSContent(
@@ -1448,6 +1887,13 @@ class IPFSProtocol(Protocol):
             )
 
             self.ipfs_content[cid] = ipfs_content
+
+            if (
+                self.config
+                and hasattr(self.config, "ipfs")
+                and getattr(self.config.ipfs, "enable_pinning", False)
+            ):
+                await self.pin_content(cid)
 
             # Emit content added event
             await emit_event(
@@ -1466,7 +1912,6 @@ class IPFSProtocol(Protocol):
 
         except ipfshttpclient.exceptions.Error as e:
             self.logger.exception("Failed to add content to IPFS")
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1480,7 +1925,6 @@ class IPFSProtocol(Protocol):
             return ""
         except Exception as e:  # pragma: no cover - Generic error handler
             self.logger.exception("Unexpected error adding content to IPFS")
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1493,129 +1937,253 @@ class IPFSProtocol(Protocol):
             )
             return ""
 
-    async def get_content(self, cid: str) -> Optional[bytes]:
-        """Get content from IPFS by CID.
+    async def add_path(
+        self,
+        path: Union[str, Path],
+        *,
+        pin: bool = False,
+    ) -> dict[str, Any]:
+        """Add a file or directory to IPFS (daemon and/or local store)."""
+        target = Path(path)
+        if not target.exists():
+            msg = f"Path does not exist: {target}"
+            raise FileNotFoundError(msg)
 
-        First tries to retrieve from IPFS daemon, then falls back to peer-based retrieval.
+        if target.is_file() and self._ipfs_connected and self._ipfs_client is not None:
+            raw_bytes = await to_thread(target.read_bytes)
+            cid = await self.add_content(raw_bytes)
+            if not cid:
+                msg = f"Failed to add file to IPFS: {target}"
+                raise RuntimeError(msg)
+            if cid in self.ipfs_content:
+                self.ipfs_content[cid].name = target.name
+            if pin:
+                await self.pin_content(cid)
+            return {
+                "cid": cid,
+                "size": len(raw_bytes),
+                "pinned": cid in self._pinned_cids,
+                "name": target.name,
+                "is_dir": False,
+                "file_count": 1,
+            }
+
+        if not self._is_operational():
+            msg = "IPFS protocol is not operational"
+            raise ConnectionError(msg)
+
+        if self._local_store is None:
+            self._init_local_store(Path(".ccbt") / "ipfs_store")
+        if self._local_store is None:
+            msg = "Failed to initialize local IPFS blockstore"
+            raise RuntimeError(msg)
+
+        auto_pin = pin or bool(
+            self.config
+            and hasattr(self.config, "ipfs")
+            and getattr(self.config.ipfs, "enable_pinning", False)
+        )
+        record = await to_thread(self._local_store.put_path, target, pin=auto_pin)
+        cid = str(record["cid"])
+        size = int(record.get("size", 0))
+        is_dir = bool(record.get("is_dir", False))
+        self.ipfs_content[cid] = IPFSContent(
+            cid=cid,
+            size=size,
+            blocks=list(record.get("blocks", [])),
+            links=list(record.get("links", [])),
+            last_accessed=time.time(),
+            name=str(record.get("name", target.name)),
+            is_dir=is_dir,
+        )
+        if auto_pin:
+            self._pinned_cids.add(cid)
+            if self._ipfs_connected and self._ipfs_client is not None:
+                with contextlib.suppress(Exception):
+                    await self.pin_content(cid)
+
+        await emit_event(
+            Event(
+                event_type=EventType.IPFS_CONTENT_ADDED.value,
+                data={
+                    "cid": cid,
+                    "size": size,
+                    "is_dir": is_dir,
+                    "name": target.name,
+                    "timestamp": time.time(),
+                },
+            ),
+        )
+        return {
+            "cid": cid,
+            "size": size,
+            "pinned": cid in self._pinned_cids,
+            "name": target.name,
+            "is_dir": is_dir,
+            "file_count": int(record.get("file_count", 1)),
+        }
+
+    async def _fetch_from_gateways(
+        self, cid: str, subpath: str = ""
+    ) -> Optional[bytes]:
+        """Fetch IPFS content from configured HTTP gateways with CID verification."""
+        if not self.ipfs_gateway_urls:
+            return None
+        req_timeout = float(
+            getattr(getattr(self.config, "ipfs", None), "request_timeout", 30) or 30
+        )
+        timeout = aiohttp.ClientTimeout(total=req_timeout)
+        suffix = f"{cid}/{subpath.lstrip('/')}" if subpath else cid
+
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for gw in self.ipfs_gateway_urls:
+                base = gw if gw.endswith("/") else f"{gw}/"
+                url = f"{base}{suffix}"
+                try:
+                    _validate_http_rpc_url(url)
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            continue
+                        payload = await resp.read()
+                        if (
+                            not subpath
+                            and is_valid_cid(cid)
+                            and not verify_cid_bytes(payload, cid)
+                        ):
+                            self.logger.warning(
+                                "Gateway %s returned payload failing CID integrity for %s",
+                                gw,
+                                cid,
+                            )
+                            continue
+                        return payload
+                except Exception as e:
+                    self.logger.debug("Gateway fetch failed (%s): %s", url, e)
+        return None
+
+    async def get_content(self, cid: str) -> Optional[bytes]:
+        """Get content from IPFS by CID or ``ipfs://`` reference.
+
+        Tries Kubo daemon first, then local blockstore / HTTP gateways (when
+        managed fallback is enabled), then peer-based Bitswap retrieval.
         """
+        try:
+            resolved_cid, subpath = parse_ipfs_ref(cid)
+        except ValueError:
+            return None
+
         if not self._ipfs_connected or self._ipfs_client is None:
-            self.logger.warning("IPFS daemon not connected, cannot retrieve content")
+            if not (self._enable_local_fallback and self._local_active):
+                self.logger.warning(
+                    "IPFS daemon not connected, cannot retrieve content"
+                )
+                return None
+
+            # Check embedded local blockstore first
+            if self._local_store is not None:
+                local_bytes = await to_thread(
+                    self._local_store.get_bytes, resolved_cid, subpath
+                )
+                if local_bytes is not None:
+                    await self._record_retrieved_content(resolved_cid, local_bytes)
+                    await self._emit_retrieved(resolved_cid, len(local_bytes))
+                    return local_bytes
+
+            # Fallback to HTTP gateways with cryptographic CID verification
+            gw_bytes = await self._fetch_from_gateways(resolved_cid, subpath)
+            if gw_bytes is not None:
+                if self._local_store is not None and not subpath:
+                    await to_thread(
+                        self._local_store.put_raw_block,
+                        gw_bytes,
+                        cid_override=resolved_cid,
+                    )
+                await self._record_retrieved_content(resolved_cid, gw_bytes)
+                await self._emit_retrieved(resolved_cid, len(gw_bytes))
+                return gw_bytes
+
             return None
 
         # First, try daemon retrieval (faster if content is local)
+        cat_arg = f"{resolved_cid}/{subpath}" if subpath else resolved_cid
         try:
             content_data = await to_thread(
-                lambda: self._ipfs_client.cat(cid)  # type: ignore[arg-type]
+                lambda: self._ipfs_client.cat(cat_arg)  # type: ignore[union-attr]
             )
 
+            if content_data is not None and (
+                subpath or self._verify_cid_integrity(content_data, resolved_cid)
+            ):
+                if self._local_store is not None and not subpath:
+                    await to_thread(
+                        self._local_store.put_raw_block,
+                        content_data,
+                        cid_override=resolved_cid,
+                    )
+                await self._record_retrieved_content(resolved_cid, content_data)
+                await self._emit_retrieved(resolved_cid, len(content_data))
+                self.logger.info(
+                    "Retrieved content from IPFS daemon with CID %s", resolved_cid
+                )
+                return content_data
             if content_data:
-                # Verify CID integrity
-                if self._verify_cid_integrity(content_data, cid):
-                    # Update content tracking
-                    if cid in self.ipfs_content:
-                        content = self.ipfs_content[cid]
-                        content.last_accessed = time.time()
-                    else:
-                        blocks, links = await self._extract_blocks_and_links(cid)
-                        ipfs_content = IPFSContent(
-                            cid=cid,
-                            size=len(content_data),
-                            blocks=blocks,
-                            links=links,
-                            last_accessed=time.time(),
-                        )
-                        self.ipfs_content[cid] = ipfs_content
-
-                    # Emit content retrieved event
-                    await emit_event(
-                        Event(
-                            event_type=EventType.IPFS_CONTENT_RETRIEVED.value,
-                            data={
-                                "cid": cid,
-                                "size": len(content_data),
-                                "timestamp": time.time(),
-                            },
-                        ),
-                    )
-
-                    self.logger.info(
-                        "Retrieved content from IPFS daemon with CID %s", cid
-                    )
-                    return content_data
-                self.logger.warning("CID verification failed for %s", cid)
+                self.logger.warning("CID verification failed for %s", resolved_cid)
 
         except ipfshttpclient.exceptions.Error as e:
             self.logger.debug(
-                "Daemon retrieval failed for CID %s, trying peers: %s", cid, e
+                "Daemon retrieval failed for CID %s, trying peers: %s",
+                resolved_cid,
+                e,
             )
         except Exception as e:  # pragma: no cover - Generic error handler
             self.logger.debug("Error in daemon retrieval: %s", e)
 
         # Fallback: peer-based retrieval
         try:
-            self.logger.info("Attempting peer-based retrieval for CID %s", cid)
+            self.logger.info("Attempting peer-based retrieval for CID %s", resolved_cid)
 
-            # Find peers that have this content
-            content_peers = await self._find_content_peers(cid)
-
+            content_peers = await self._find_content_peers(resolved_cid)
             if not content_peers:
-                self.logger.warning("No peers found with content for CID %s", cid)
-                return None
-
-            # Request blocks from peers
-            # For now, request the root CID as a single block
-            # In a full implementation, we'd need to get the DAG structure first
-            requested_blocks = await self._request_blocks_from_peers(
-                [cid], content_peers
-            )
-
-            if cid not in requested_blocks:
-                self.logger.warning("Failed to retrieve block %s from peers", cid)
-                return None
-
-            # Reconstruct content (for simple cases, block is the content)
-            content_data = requested_blocks[cid]
-
-            # Verify CID integrity
-            if not self._verify_cid_integrity(content_data, cid):
+                if self._enable_local_fallback:
+                    gw_bytes = await self._fetch_from_gateways(resolved_cid, subpath)
+                    if gw_bytes is not None:
+                        await self._record_retrieved_content(resolved_cid, gw_bytes)
+                        await self._emit_retrieved(resolved_cid, len(gw_bytes))
+                        return gw_bytes
                 self.logger.warning(
-                    "CID verification failed for peer-retrieved content %s", cid
+                    "No peers found with content for CID %s", resolved_cid
                 )
                 return None
 
-            # Update content tracking
-            if cid in self.ipfs_content:
-                content = self.ipfs_content[cid]
-                content.last_accessed = time.time()
-            else:
-                blocks, links = await self._extract_blocks_and_links(cid)
-                ipfs_content = IPFSContent(
-                    cid=cid,
-                    size=len(content_data),
-                    blocks=blocks,
-                    links=links,
-                    last_accessed=time.time(),
-                )
-                self.ipfs_content[cid] = ipfs_content
-
-            # Emit content retrieved event
-            await emit_event(
-                Event(
-                    event_type=EventType.IPFS_CONTENT_RETRIEVED.value,
-                    data={
-                        "cid": cid,
-                        "size": len(content_data),
-                        "timestamp": time.time(),
-                    },
-                ),
+            requested_blocks = await self._request_blocks_from_peers(
+                [resolved_cid], content_peers
             )
 
-            self.logger.info("Retrieved content from peers with CID %s", cid)
+            if resolved_cid not in requested_blocks:
+                self.logger.warning(
+                    "Failed to retrieve block %s from peers", resolved_cid
+                )
+                return None
+
+            content_data = requested_blocks[resolved_cid]
+
+            if not self._verify_cid_integrity(content_data, resolved_cid):
+                self.logger.warning(
+                    "CID verification failed for peer-retrieved content %s",
+                    resolved_cid,
+                )
+                return None
+
+            await self._record_retrieved_content(resolved_cid, content_data)
+            await self._emit_retrieved(resolved_cid, len(content_data))
+
+            self.logger.info("Retrieved content from peers with CID %s", resolved_cid)
             return content_data
 
         except Exception as e:  # pragma: no cover - Generic error handler
-            self.logger.exception("Error in peer-based retrieval for CID %s", cid)
-            # Emit error event
+            self.logger.exception(
+                "Error in peer-based retrieval for CID %s", resolved_cid
+            )
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1627,6 +2195,75 @@ class IPFSProtocol(Protocol):
                 ),
             )
             return None
+
+    async def _record_retrieved_content(self, cid: str, data: bytes) -> None:
+        """Update in-memory content tracking after successful retrieval."""
+        now = time.time()
+        if cid in self.ipfs_content:
+            self.ipfs_content[cid].last_accessed = now
+        else:
+            blocks, links = await self._extract_blocks_and_links(cid)
+            self.ipfs_content[cid] = IPFSContent(
+                cid=cid,
+                size=len(data),
+                blocks=blocks,
+                links=links,
+                last_accessed=now,
+            )
+
+    async def _emit_retrieved(self, cid: str, size: int) -> None:
+        """Emit IPFS_CONTENT_RETRIEVED event."""
+        await emit_event(
+            Event(
+                event_type=EventType.IPFS_CONTENT_RETRIEVED.value,
+                data={
+                    "cid": cid,
+                    "size": size,
+                    "timestamp": time.time(),
+                },
+            ),
+        )
+
+    async def get_to_path(
+        self,
+        cid_or_uri: str,
+        output_path: Union[str, Path],
+    ) -> Optional[dict[str, Any]]:
+        """Retrieve CID or ``ipfs://`` reference and materialize to *output_path*."""
+        resolved_cid, subpath = parse_ipfs_ref(cid_or_uri)
+        if self._local_store is not None and self._local_store.has_cid(resolved_cid):
+            exported = await to_thread(
+                self._local_store.export_to_path,
+                resolved_cid,
+                output_path,
+                subpath,
+            )
+            if exported is not None:
+                entry = self._local_store.get_entry(resolved_cid) or {}
+                return {
+                    "cid": resolved_cid,
+                    "saved_to": str(exported),
+                    "output_path": str(exported),
+                    "size": int(entry.get("size", 0)),
+                    "is_dir": bool(entry.get("is_dir", False)),
+                }
+
+        payload = await self.get_content(cid_or_uri)
+        if payload is None:
+            return None
+        dest = Path(output_path)
+        if dest.exists() and dest.is_dir():
+            fname = Path(subpath).name if subpath else resolved_cid[:24]
+            dest = dest / fname
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        await to_thread(dest.write_bytes, payload)
+        return {
+            "cid": resolved_cid,
+            "saved_to": str(dest),
+            "output_path": str(dest),
+            "size": len(payload),
+            "is_dir": False,
+        }
 
     async def _request_blocks_from_peers(
         self, cids: list[str], peers: list[str]
@@ -1828,8 +2465,6 @@ class IPFSProtocol(Protocol):
         try:
             # Regenerate CID from data using IPFS client if available
             if self._ipfs_connected and self._ipfs_client is not None:
-                # Use IPFS client to add data and get CID
-                # This is synchronous but we're in a sync method
                 try:
                     result = self._ipfs_client.add_bytes(data, cid_version=1)
                     if isinstance(result, dict):
@@ -1837,20 +2472,18 @@ class IPFSProtocol(Protocol):
                     else:
                         actual_cid = str(result)
 
-                    # Compare CIDs
-                    return actual_cid == expected_cid
+                    if actual_cid == expected_cid:
+                        return True
                 except Exception as e:
                     self.logger.warning("Failed to verify CID using IPFS client: %s", e)
 
-            # Fallback: hash-based verification
-            # For CID v1, we can't easily regenerate without IPFS
-            # So we'll use a simple hash check as fallback
-            data_hash = hashlib.sha256(data).hexdigest()
+            # True multiformats CIDv0/CIDv1 cryptographic verification
+            if is_valid_cid(expected_cid):
+                return verify_cid_bytes(data, expected_cid)
 
-            # Simple check: if expected_cid contains the hash (basic validation)
-            # This is not perfect but works as a fallback
+            # Fallback: hash-based verification for synthetic/mock CIDs
+            data_hash = hashlib.sha256(data).hexdigest()
             if expected_cid and data_hash:
-                # Check if hash appears in CID (basic integrity check)
                 return data_hash[:32] in expected_cid or expected_cid[:32] in data_hash
 
             return False
@@ -1862,6 +2495,25 @@ class IPFSProtocol(Protocol):
     async def pin_content(self, cid: str) -> bool:
         """Pin content in IPFS."""
         if not self._ipfs_connected or self._ipfs_client is None:
+            if (
+                self._enable_local_fallback
+                and self._local_active
+                and self._local_store is not None
+            ):
+                resolved_cid, _ = parse_ipfs_ref(cid)
+                pinned = await to_thread(self._local_store.pin, resolved_cid)
+                if pinned:
+                    self._pinned_cids.add(resolved_cid)
+                    await emit_event(
+                        Event(
+                            event_type=EventType.IPFS_CONTENT_PINNED.value,
+                            data={
+                                "cid": resolved_cid,
+                                "timestamp": time.time(),
+                            },
+                        ),
+                    )
+                return pinned
             self.logger.warning("IPFS daemon not connected, cannot pin content")
             return False
 
@@ -1874,6 +2526,8 @@ class IPFSProtocol(Protocol):
 
             # Track pinned CID
             self._pinned_cids.add(cid)
+            if self._local_store is not None:
+                await to_thread(self._local_store.pin, cid)
 
             # Emit content pinned event
             await emit_event(
@@ -1891,7 +2545,6 @@ class IPFSProtocol(Protocol):
 
         except ipfshttpclient.exceptions.Error as e:
             self.logger.warning("Failed to pin content with CID %s: %s", cid, e)
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1905,7 +2558,6 @@ class IPFSProtocol(Protocol):
             return False
         except Exception as e:  # pragma: no cover - Generic error handler
             self.logger.exception("Unexpected error pinning content")
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1921,6 +2573,24 @@ class IPFSProtocol(Protocol):
     async def unpin_content(self, cid: str) -> bool:
         """Unpin content from IPFS."""
         if not self._ipfs_connected or self._ipfs_client is None:
+            if (
+                self._enable_local_fallback
+                and self._local_active
+                and self._local_store is not None
+            ):
+                resolved_cid, _ = parse_ipfs_ref(cid)
+                await to_thread(self._local_store.unpin, resolved_cid)
+                self._pinned_cids.discard(resolved_cid)
+                await emit_event(
+                    Event(
+                        event_type=EventType.IPFS_CONTENT_UNPINNED.value,
+                        data={
+                            "cid": resolved_cid,
+                            "timestamp": time.time(),
+                        },
+                    ),
+                )
+                return True
             self.logger.warning("IPFS daemon not connected, cannot unpin content")
             return False
 
@@ -1933,6 +2603,8 @@ class IPFSProtocol(Protocol):
 
             # Remove from pinned tracking
             self._pinned_cids.discard(cid)
+            if self._local_store is not None:
+                await to_thread(self._local_store.unpin, cid)
 
             # Emit content unpinned event
             await emit_event(
@@ -1950,7 +2622,6 @@ class IPFSProtocol(Protocol):
 
         except ipfshttpclient.exceptions.Error as e:
             self.logger.warning("Failed to unpin content with CID %s: %s", cid, e)
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1964,7 +2635,6 @@ class IPFSProtocol(Protocol):
             return False
         except Exception as e:  # pragma: no cover - Generic error handler
             self.logger.exception("Unexpected error unpinning content")
-            # Emit error event
             await emit_event(
                 Event(
                     event_type=EventType.PROTOCOL_ERROR.value,
@@ -1977,15 +2647,88 @@ class IPFSProtocol(Protocol):
             )
             return False
 
+    async def connect_multiaddr(self, multiaddr_str: str) -> bool:
+        """Connect to an IPFS swarm peer given a multiaddr string."""
+        cleaned = (multiaddr_str or "").strip()
+        if not cleaned:
+            return False
+        try:
+            components = self._parse_multiaddr(cleaned)
+        except ValueError:
+            # py-multiaddr 0.0.9 rejects modern libp2p Ed25519 identity PeerIDs
+            # (12D3KooW...) and /dnsaddr/; parse standard slash-delimited segments.
+            tokens = [seg for seg in cleaned.split("/") if seg]
+            if len(tokens) < 2 or tokens[0] not in {
+                "ip4",
+                "ip6",
+                "dns",
+                "dns4",
+                "dns6",
+                "dnsaddr",
+            }:
+                raise
+            components = {"ip": tokens[1], "port": 4001, "peer_id": ""}
+            for idx in range(0, len(tokens) - 1, 2):
+                proto_tok, val_tok = tokens[idx], tokens[idx + 1]
+                if proto_tok in {"tcp", "udp"} and val_tok.isdigit():
+                    components["port"] = int(val_tok)
+                elif proto_tok in {"p2p", "ipfs"}:
+                    components["peer_id"] = val_tok
+        peer_id_str = str(components.get("peer_id", ""))
+        ip = str(components.get("ip", ""))
+        port = int(components.get("port", 4001) or 4001)
+
+        if self._ipfs_connected and self._ipfs_client is not None:
+            try:
+                await asyncio.wait_for(
+                    to_thread(self._ipfs_client.swarm.connect, cleaned),
+                    timeout=30.0,
+                )
+            except Exception as e:
+                self.logger.warning(
+                    "Failed connecting swarm multiaddr %s: %s", cleaned, e
+                )
+                return False
+        elif not (self._enable_local_fallback and self._local_active):
+            return False
+
+        peer_key = peer_id_str or f"{ip}:{port}"
+        self.ipfs_peers[peer_key] = IPFSPeer(
+            peer_id=peer_key,
+            multiaddr=cleaned,
+            protocols=["/ipfs/bitswap/1.2.0"],
+            last_seen=time.time(),
+        )
+        self.stats.connections_established += 1
+        self.update_stats()
+        return True
+
+    async def find_providers(self, cid_or_uri: str) -> list[str]:
+        """Find IPFS DHT and local providers for *cid_or_uri*."""
+        resolved_cid, _ = parse_ipfs_ref(cid_or_uri)
+        providers = list(await self._find_content_peers(resolved_cid))
+        if (
+            self._local_store is not None
+            and self._local_store.has_cid(resolved_cid)
+            and "local-blockstore" not in providers
+        ):
+            providers.insert(0, "local-blockstore")
+        return providers
+
     def add_gateway(self, gateway_url: str) -> None:
         """Add IPFS gateway."""
-        if gateway_url not in self.ipfs_gateway_urls:
-            self.ipfs_gateway_urls.append(gateway_url)
+        cleaned = gateway_url.strip()
+        if cleaned and not cleaned.endswith("/"):
+            cleaned = f"{cleaned}/"
+        if cleaned and cleaned not in self.ipfs_gateway_urls:
+            self.ipfs_gateway_urls.append(cleaned)
 
     def remove_gateway(self, gateway_url: str) -> None:
         """Remove IPFS gateway."""
-        if gateway_url in self.ipfs_gateway_urls:
-            self.ipfs_gateway_urls.remove(gateway_url)
+        candidates = {gateway_url.strip(), f"{gateway_url.strip().rstrip('/')}/"}
+        self.ipfs_gateway_urls = [
+            gw for gw in self.ipfs_gateway_urls if gw not in candidates
+        ]
 
     def get_ipfs_peers(self) -> dict[str, IPFSPeer]:
         """Get IPFS peers."""
@@ -2008,11 +2751,14 @@ class IPFSProtocol(Protocol):
             "blocks_count": len(content.blocks),
             "links_count": len(content.links),
             "last_accessed": content.last_accessed,
+            "pinned": cid in self._pinned_cids,
+            "name": content.name,
+            "is_dir": content.is_dir,
         }
 
     def get_all_content_stats(self) -> dict[str, dict[str, Any]]:
         """Get statistics for all content."""
-        stats = {}
+        stats: dict[str, dict[str, Any]] = {}
 
         for cid, content in self.ipfs_content.items():
             stats[cid] = {
@@ -2020,6 +2766,49 @@ class IPFSProtocol(Protocol):
                 "blocks_count": len(content.blocks),
                 "links_count": len(content.links),
                 "last_accessed": content.last_accessed,
+                "pinned": cid in self._pinned_cids,
+                "name": content.name,
+                "is_dir": content.is_dir,
             }
 
         return stats
+
+    def get_status_summary(self) -> dict[str, Any]:
+        """Return comprehensive IPFS runtime status snapshot."""
+        total_bytes = sum(item.size for item in self.ipfs_content.values())
+        state_val = (
+            self.state.value if hasattr(self.state, "value") else str(self.state)
+        )
+        ipfs_cfg = getattr(self.config, "ipfs", None)
+        return {
+            "enabled": self._is_operational(),
+            "daemon_connected": self._ipfs_connected,
+            "local_fallback_active": self._local_active,
+            "mode": self._mode,
+            "state": state_val,
+            "node_id": self._node_id,
+            "api_url": self.ipfs_api_url,
+            "gateway_urls": list(self.ipfs_gateway_urls),
+            "peer_count": len(self.ipfs_peers),
+            "content_count": len(self.ipfs_content),
+            "pinned_count": len(self._pinned_cids),
+            "total_bytes": total_bytes,
+            "bytes_sent": self.stats.bytes_sent,
+            "bytes_received": self.stats.bytes_received,
+            "messages_sent": self.stats.messages_sent,
+            "messages_received": self.stats.messages_received,
+            "errors": self.stats.errors,
+            "enable_pinning": bool(getattr(ipfs_cfg, "enable_pinning", False)),
+            "enable_dht": bool(getattr(ipfs_cfg, "enable_dht", True)),
+            "store_path": (
+                str(self._local_store.root_dir)
+                if self._local_store is not None
+                else None
+            ),
+        }
+
+    def get_protocol_info(self) -> dict[str, Any]:
+        """Return protocol summary dictionary used by SessionAdapter / IPC."""
+        info = super().get_protocol_info()
+        info.update(self.get_status_summary())
+        return info

@@ -461,6 +461,33 @@ conflict_resolution_strategy = "last_write_wins"
 git_auto_commit = false
 consensus_threshold = 0.5
 max_update_queue_size = 100
+magic_mode = "hf_default"
+reject_magic_mismatch = true
+
+[messenger]
+enable_messenger = true
+require_allowlist_contacts = false
+enable_forward_secrecy = true
+cipher_suite = "chacha20_poly1305"
+enable_direct_bep10 = true
+enable_webrtc_datachannel = true
+enable_workspace_gossip = true
+enable_secure_relay = false
+secure_relay_urls = []
+secure_relay_only = false
+trusted_relay_peers = []
+enable_dht_offline_inbox = true
+offline_store_backend = "auto"
+offline_ttl_seconds = 604800
+attachment_transport = "auto"
+inline_attachment_max_bytes = 32768
+max_attachment_size_mb = 1024
+encrypt_attachments = true
+auto_pin_ipfs_attachments = true
+enable_live_file_updates = true
+auto_accept_workspace_invites = false
+history_retention_days = 90
+encrypt_local_history = true
 
 [plugins]
 enable_plugins = true

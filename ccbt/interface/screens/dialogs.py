@@ -69,6 +69,7 @@ except ImportError:
     class Checkbox:  # type: ignore[no-redef]
         """Checkbox widget stub."""
 
+
 if TYPE_CHECKING:
     from ccbt.session.session import AsyncSessionManager
 
@@ -129,9 +130,17 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
         """Compose the quick add torrent screen."""
         with Container(id="dialog"):
             with Container(id="content"):
-                yield Static(_("Quick Add Torrent"), id="title")
-                yield Static(_("Enter torrent file path or magnet link:"), id="label")
-                yield Input(placeholder=_("Path or magnet://..."), id="torrent-input")
+                yield Static(_("Quick Add (Torrent / Magnet / XET / IPFS)"), id="title")
+                yield Static(
+                    _(
+                        "Enter .torrent path, magnet:, .tonic / tonic?:, or ipfs:// / CID:"
+                    ),
+                    id="label",
+                )
+                yield Input(
+                    placeholder=_("Path, magnet:, tonic?:..., or ipfs://<cid>"),
+                    id="torrent-input",
+                )
             with Horizontal(id="buttons"):
                 yield Button(_("Cancel"), id="cancel", variant="default")
                 yield Button(_("Add"), id="submit", variant="primary")
@@ -181,14 +190,60 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
             logger.debug("Error in quick add: %s", e)
 
     async def _submit_add(self, path: str) -> None:  # pragma: no cover
-        """Background add with timeout so a dead daemon cannot hang the UI."""
+        """Background add with timeout supporting BitTorrent, XET, and IPFS inputs."""
+        from pathlib import Path as _Path
+
         from rich.text import Text
+
+        from ccbt.storage.ipfs_store import looks_like_ipfs_input
 
         timeout_seconds = 120.0 if path.startswith("magnet:") else 60.0
         try:
-            if hasattr(self.dashboard, "_command_executor") and self.dashboard._command_executor:
+            executor = getattr(self.dashboard, "_command_executor", None)
+            dp = getattr(self.dashboard, "_data_provider", None)
+
+            # 1) IPFS CID / ipfs:// / /ipfs/ intake
+            if executor and looks_like_ipfs_input(path):
                 result = await asyncio.wait_for(
-                    self.dashboard._command_executor.execute_command(
+                    executor.execute_command("ipfs.get", cid=path, output_path=None),
+                    timeout=timeout_seconds,
+                )
+                if result and result.success:
+                    cid = (result.data or {}).get("cid", path)
+                    if dp is not None and hasattr(dp, "invalidate_cache"):
+                        dp.invalidate_cache("ipfs_status")
+                        dp.invalidate_cache("ipfs_content")
+                    self.dismiss(f"ipfs:{cid}")  # type: ignore[attr-defined]
+                    return
+                error_msg = f"Error: {result.error if result else 'Failed to retrieve IPFS content'}"
+            # 2) XET .tonic file or tonic?: link intake
+            elif executor and (
+                path.startswith("tonic?:") or path.lower().endswith(".tonic")
+            ):
+                xet_kwargs: dict[str, Any] = {}
+                if path.startswith("tonic?:"):
+                    xet_kwargs["tonic_link"] = path
+                    xet_kwargs["folder_path"] = str(
+                        _Path("downloads") / "xet_workspace"
+                    )
+                else:
+                    xet_kwargs["tonic_file"] = path
+                    xet_kwargs["folder_path"] = str(_Path(path).with_suffix(""))
+                result = await asyncio.wait_for(
+                    executor.execute_command("xet.add_xet_folder", **xet_kwargs),
+                    timeout=timeout_seconds,
+                )
+                if result and result.success:
+                    fkey = (result.data or {}).get("folder_key", "xet")
+                    if dp is not None and hasattr(dp, "invalidate_cache"):
+                        dp.invalidate_cache("xet_folders")
+                    self.dismiss(f"xet:{fkey}")  # type: ignore[attr-defined]
+                    return
+                error_msg = f"Error: {result.error if result else 'Failed to add XET workspace'}"
+            # 3) Standard BitTorrent file or magnet link
+            elif executor:
+                result = await asyncio.wait_for(
+                    executor.execute_command(
                         "torrent.add",
                         path_or_magnet=path,
                         output_dir=None,
@@ -197,13 +252,14 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
                     timeout=timeout_seconds,
                 )
                 if result and result.success:
-                    info_hash_hex = result.data.get("info_hash", "") if result.data else ""
+                    info_hash_hex = (
+                        result.data.get("info_hash", "") if result.data else ""
+                    )
                     if info_hash_hex:
                         logger.debug(
                             "QuickAddTorrentScreen: Torrent added successfully, info_hash: %s",
                             info_hash_hex,
                         )
-                        dp = getattr(self.dashboard, "_data_provider", None)
                         if dp is not None and hasattr(dp, "invalidate_cache"):
                             dp.invalidate_cache("torrent_list")
                             dp.invalidate_cache("global_stats")
@@ -211,12 +267,16 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
                         if hasattr(self.dashboard, "_schedule_poll"):
                             self.dashboard._schedule_poll()  # type: ignore[attr-defined]
                         if hasattr(self.dashboard, "refresh_ui_bindings"):
-                            self.dashboard.call_later(self.dashboard.refresh_ui_bindings)  # type: ignore[attr-defined]
+                            self.dashboard.call_later(
+                                self.dashboard.refresh_ui_bindings
+                            )  # type: ignore[attr-defined]
                         self.dismiss(info_hash_hex)  # type: ignore[attr-defined]
                         return
                     error_msg = "Error: Torrent added but no info hash returned"
                 else:
-                    error_msg = f"Error: {result.error if result else 'Failed to add torrent'}"
+                    error_msg = (
+                        f"Error: {result.error if result else 'Failed to add torrent'}"
+                    )
             elif hasattr(self, "session") and self.session is not None:
                 info_hash_hex = await asyncio.wait_for(
                     self.session.add_torrent(path, resume=False),
@@ -244,7 +304,7 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
 
     def on_button_pressed(self, event: Button.Pressed) -> None:  # pragma: no cover
         """Handle button presses.
-        
+
         Note: Use call_later to avoid blocking UI thread.
         Button press handlers should return immediately to prevent screen freezes.
         """
@@ -255,6 +315,7 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
                     await self.action_cancel()
                 except Exception as e:
                     logger.error("Error in async cancel: %s", e, exc_info=True)
+
             asyncio.create_task(cancel_async())
         elif event.button.id == "submit":
             # Note: Schedule async work without blocking
@@ -264,6 +325,7 @@ class QuickAddTorrentScreen(ModalScreen):  # type: ignore[misc]
                     await self.action_submit()
                 except Exception as e:
                     logger.error("Error in async submit: %s", e, exc_info=True)
+
             # Create task immediately - this returns immediately and doesn't block
             asyncio.create_task(submit_async())
 
@@ -627,7 +689,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
         )
 
         help_widget = Static(  # type: ignore[assignment]
-            _("Set rate limits for this torrent:\n\nEnter 0 or leave empty for unlimited."),
+            _(
+                "Set rate limits for this torrent:\n\nEnter 0 or leave empty for unlimited."
+            ),
             id="step4_help",
         )
         content.mount(help_widget)  # type: ignore[attr-defined]
@@ -764,7 +828,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
 
         # Add link to Xet management screen
         xet_help = Static(  # type: ignore[assignment]
-            _("\n[dim]Press Ctrl+X in main dashboard to manage Xet settings globally[/dim]"),
+            _(
+                "\n[dim]Press Ctrl+X in main dashboard to manage Xet settings globally[/dim]"
+            ),
             id="xet_help_link",
         )
         content.mount(xet_help)  # type: ignore[attr-defined]
@@ -818,7 +884,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
 
         # Add link to IPFS management screen
         ipfs_help = Static(  # type: ignore[assignment]
-            _("\n[dim]Press Ctrl+I in main dashboard to manage IPFS content and peers[/dim]"),
+            _(
+                "\n[dim]Press Ctrl+Y in main dashboard to manage IPFS content and peers[/dim]"
+            ),
             id="ipfs_help_link",
         )
         content.mount(ipfs_help)  # type: ignore[attr-defined]
@@ -890,7 +958,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
 
         # Add link to uTP management screen
         utp_help = Static(  # type: ignore[assignment]
-            _("\n[dim]Press Ctrl+U in main dashboard to configure uTP settings globally[/dim]"),
+            _(
+                "\n[dim]Press Ctrl+U in main dashboard to configure uTP settings globally[/dim]"
+            ),
             id="utp_help_link",
         )
         content.mount(utp_help)  # type: ignore[attr-defined]
@@ -928,7 +998,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
 
         # Add link to NAT management screen
         nat_help = Static(  # type: ignore[assignment]
-            _("\n[dim]Press Ctrl+N in main dashboard to manage NAT settings globally[/dim]"),
+            _(
+                "\n[dim]Press Ctrl+N in main dashboard to manage NAT settings globally[/dim]"
+            ),
             id="nat_help_link",
         )
         content.mount(nat_help)  # type: ignore[attr-defined]
@@ -993,7 +1065,9 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
                         None, self.session.load_torrent, Path(path)
                     )
                 if not self.torrent_data:
-                    self._show_error(_("Could not load torrent: {path}").format(path=path))
+                    self._show_error(
+                        _("Could not load torrent: {path}").format(path=path)
+                    )
                     return False
             except Exception as e:
                 self._show_error(_("Error loading torrent: {error}").format(error=e))
@@ -1119,7 +1193,10 @@ class AddTorrentScreen(ModalScreen):  # type: ignore[misc]
             # Access private method for internal dashboard functionality
             # Note: Use asyncio.create_task to avoid blocking UI
             import asyncio
-            asyncio.create_task(self.dashboard._process_add_torrent(self.torrent_path, options))
+
+            asyncio.create_task(
+                self.dashboard._process_add_torrent(self.torrent_path, options)
+            )
         except Exception as e:
             logger.error("Error submitting add torrent form: %s", e, exc_info=True)
             self._show_error(_("Error submitting form: {error}").format(error=str(e)))
@@ -1152,7 +1229,9 @@ class LoadingFileListScreen(ModalScreen):  # type: ignore[misc]
     }
     """
 
-    def __init__(self, dashboard: Any, info_hash: str, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, dashboard: Any, info_hash: str, *args: Any, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.dashboard = dashboard
         self.info_hash = info_hash
@@ -1191,9 +1270,7 @@ class LoadingFileListScreen(ModalScreen):  # type: ignore[misc]
                 await asyncio.sleep(0.5)
                 try:
                     files = await asyncio.wait_for(
-                        self.dashboard._data_provider.get_torrent_files(
-                            self.info_hash
-                        ),
+                        self.dashboard._data_provider.get_torrent_files(self.info_hash),
                         timeout=10.0,
                     )
                 except (asyncio.TimeoutError, Exception):
@@ -1295,13 +1372,30 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
                 yield Static("", id="meta-name")
                 yield Static("", id="meta-size")
                 yield Static("", id="meta-files")
-                yield Static(_("Metadata is loading. File selection will appear when available."), id="info-message")
-                yield Static(_("You can skip waiting and continue with all files selected."), id="skip-message")
+                yield Static(
+                    _(
+                        "Metadata is loading. File selection will appear when available."
+                    ),
+                    id="info-message",
+                )
+                yield Static(
+                    _("You can skip waiting and continue with all files selected."),
+                    id="skip-message",
+                )
                 from textual.widgets import Checkbox
-                yield Checkbox(_("Skip waiting and select all files"), id="skip-checkbox", value=False)
+
+                yield Checkbox(
+                    _("Skip waiting and select all files"),
+                    id="skip-checkbox",
+                    value=False,
+                )
                 with Horizontal(id="buttons"):
-                    yield Button(_("Skip & Continue"), id="skip-button", variant="default")
-                    yield Button(_("Wait for Metadata"), id="wait-button", variant="primary")
+                    yield Button(
+                        _("Skip & Continue"), id="skip-button", variant="default"
+                    )
+                    yield Button(
+                        _("Wait for Metadata"), id="wait-button", variant="primary"
+                    )
                     yield Button(_("Cancel"), id="cancel-button", variant="error")
 
     def on_mount(self) -> None:  # type: ignore[override]  # pragma: no cover
@@ -1322,6 +1416,7 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
                         # Note: Event callbacks may run in app thread or different thread
                         # Use create_task which works in both cases (Textual handles thread safety)
                         import asyncio
+
                         asyncio.create_task(self._handle_metadata_ready())
 
                 self.session.register_event_callback(  # type: ignore[attr-defined]
@@ -1339,16 +1434,20 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
                         # Note: Event callbacks may run in app thread or different thread
                         # Use create_task which works in both cases (Textual handles thread safety)
                         import asyncio
+
                         asyncio.create_task(self._handle_metadata_ready())
 
                 if EventType.METADATA_READY not in self.session._event_callbacks:  # type: ignore[attr-defined]
                     self.session._event_callbacks[EventType.METADATA_READY] = []  # type: ignore[attr-defined]
-                self.session._event_callbacks[EventType.METADATA_READY].append(on_metadata_ready)  # type: ignore[attr-defined]
+                self.session._event_callbacks[EventType.METADATA_READY].append(
+                    on_metadata_ready
+                )  # type: ignore[attr-defined]
 
             # Fallback: Use polling with reduced frequency (every 2 seconds instead of 1)
             def schedule_check() -> None:
                 """Schedule async check."""
                 import asyncio
+
                 asyncio.create_task(self._check_metadata_status())
 
             self._check_task = self.set_interval(2.0, schedule_check)  # type: ignore[attr-defined]
@@ -1357,6 +1456,7 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
             schedule_check()
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error mounting metadata loading screen: %s", e)
 
@@ -1392,6 +1492,7 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
             )
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error handling metadata ready: %s", e)
 
@@ -1429,19 +1530,21 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
                     size_w = self.query_one("#meta-size", Static)  # type: ignore[attr-defined]
                     count_w = self.query_one("#meta-files", Static)  # type: ignore[attr-defined]
                     _path_or_name = (
-                        files[0].get("path", files[0].get("name", ""))
-                        if files
-                        else ""
+                        files[0].get("path", files[0].get("name", "")) if files else ""
                     )
                     name = (status or {}).get("name") or _path_or_name
                     if isinstance(name, str) and "/" in name:
                         name = name.split("/")[0] or name
                     total = sum(
-                        f.get("size", 0) if isinstance(f, dict) else getattr(f, "size", 0)
+                        f.get("size", 0)
+                        if isinstance(f, dict)
+                        else getattr(f, "size", 0)
                         for f in files
                     )
                     name_w.update(_("Name: {name}").format(name=name or "—"))  # type: ignore[attr-defined]
-                    size_w.update(_("Size: {size}").format(size=self._format_size_ui(total)))  # type: ignore[attr-defined]
+                    size_w.update(
+                        _("Size: {size}").format(size=self._format_size_ui(total))
+                    )  # type: ignore[attr-defined]
                     count_w.update(_("Files: {count}").format(count=len(files)))  # type: ignore[attr-defined]
                 except Exception:
                     pass
@@ -1458,6 +1561,7 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
                 )
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error checking metadata status: %s", e)
             if self._status_widget:
@@ -1475,7 +1579,9 @@ class MetadataLoadingScreen(ModalScreen):  # type: ignore[misc]
         elif event.button.id == "wait-button":
             # User wants to wait for metadata - do nothing, just keep checking
             if self._status_widget:
-                self._status_widget.update("Waiting for metadata... (File selection will appear automatically)")
+                self._status_widget.update(
+                    "Waiting for metadata... (File selection will appear automatically)"
+                )
         elif event.button.id == "cancel-button":
             self._cancelled = True
             if self._check_task:
@@ -1562,12 +1668,15 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
         try:
             self._file_table = self.query_one("#file-table", DataTable)  # type: ignore[attr-defined]
             if self._file_table:
-                self._file_table.add_columns(_("Select"), _("Name"), _("Size"), _("Priority"))
+                self._file_table.add_columns(
+                    _("Select"), _("Name"), _("Size"), _("Priority")
+                )
                 self._file_table.zebra_stripes = True
 
             self.call_later(self._load_files)  # type: ignore[attr-defined]
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error mounting file selection screen: %s", e)
 
@@ -1577,7 +1686,9 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
             return
 
         try:
-            files = await self.dashboard._data_provider.get_torrent_files(self.info_hash_hex)
+            files = await self.dashboard._data_provider.get_torrent_files(
+                self.info_hash_hex
+            )
 
             if not files:
                 return
@@ -1618,10 +1729,13 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                     self._selected_files.add(file_index)
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error loading files: %s", e)
 
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:  # pragma: no cover
+    def on_data_table_row_selected(
+        self, event: DataTable.RowSelected
+    ) -> None:  # pragma: no cover
         """Handle file row selection (toggle checkbox)."""
         if not self._file_table:
             return
@@ -1645,6 +1759,7 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                 self._file_table.update_cell(row_key, "Select", checkbox)  # type: ignore[attr-defined]
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error toggling file selection: %s", e)
 
@@ -1672,6 +1787,7 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                 self._file_table.update_cell(row_key, "Select", "☑")  # type: ignore[attr-defined]
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error selecting all files: %s", e)
 
@@ -1689,6 +1805,7 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                 self._file_table.update_cell(row_key, "Select", "☐")  # type: ignore[attr-defined]
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error deselecting all files: %s", e)
 
@@ -1696,13 +1813,22 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
         """Submit file selection."""
         try:
             # Apply file selection via executor
-            if hasattr(self.dashboard, "_command_executor") and self.dashboard._command_executor:
+            if (
+                hasattr(self.dashboard, "_command_executor")
+                and self.dashboard._command_executor
+            ):
                 # First, deselect all files
                 try:
                     # Get all files to deselect unselected ones
-                    files = await self.dashboard._data_provider.get_torrent_files(self.info_hash_hex)
-                    all_indices = [f.get("index", -1) for f in files if f.get("index", -1) >= 0]
-                    unselected_indices = [idx for idx in all_indices if idx not in self._selected_files]
+                    files = await self.dashboard._data_provider.get_torrent_files(
+                        self.info_hash_hex
+                    )
+                    all_indices = [
+                        f.get("index", -1) for f in files if f.get("index", -1) >= 0
+                    ]
+                    unselected_indices = [
+                        idx for idx in all_indices if idx not in self._selected_files
+                    ]
 
                     if unselected_indices:
                         await self.dashboard._command_executor.execute_command(
@@ -1712,6 +1838,7 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                         )
                 except Exception as e:
                     import logging
+
                     logger = logging.getLogger(__name__)
                     logger.debug("Error deselecting files: %s", e)
 
@@ -1725,12 +1852,17 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
                     )
                     if not result or not result.success:
                         import logging
+
                         logger = logging.getLogger(__name__)
-                        logger.warning("Failed to set file selection: %s", result.error if result else "Unknown error")
+                        logger.warning(
+                            "Failed to set file selection: %s",
+                            result.error if result else "Unknown error",
+                        )
 
             self.dismiss(True)  # type: ignore[attr-defined]
         except Exception as e:
             import logging
+
             logger = logging.getLogger(__name__)
             logger.debug("Error submitting file selection: %s", e)
             self.dismiss(True)  # type: ignore[attr-defined]
@@ -1738,4 +1870,3 @@ class FileSelectionScreen(ModalScreen):  # type: ignore[misc]
     def action_cancel(self) -> None:  # pragma: no cover
         """Cancel file selection."""
         self.dismiss(False)  # type: ignore[attr-defined]
-

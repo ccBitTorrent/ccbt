@@ -782,6 +782,106 @@ class IPCServer:
             self._handle_set_xet_workspace_policy,
         )
 
+        # IPFS endpoints
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/ipfs/status", self._handle_ipfs_status
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/ipfs/enable", self._handle_ipfs_enable
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/ipfs/disable", self._handle_ipfs_disable
+        )
+        self.app.router.add_post(f"{API_BASE_PATH}/ipfs/add", self._handle_ipfs_add)
+        self.app.router.add_post(f"{API_BASE_PATH}/ipfs/get", self._handle_ipfs_get)
+        self.app.router.add_post(f"{API_BASE_PATH}/ipfs/pin", self._handle_ipfs_pin)
+        self.app.router.add_post(f"{API_BASE_PATH}/ipfs/unpin", self._handle_ipfs_unpin)
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/ipfs/content", self._handle_ipfs_list_content
+        )
+        self.app.router.add_get(f"{API_BASE_PATH}/ipfs/stats", self._handle_ipfs_stats)
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/ipfs/peers", self._handle_ipfs_list_peers
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/ipfs/peers/connect",
+            self._handle_ipfs_connect_peer,
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/ipfs/peers/disconnect",
+            self._handle_ipfs_disconnect_peer,
+        )
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/ipfs/providers", self._handle_ipfs_find_providers
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/ipfs/gateways", self._handle_ipfs_manage_gateway
+        )
+
+        # XET Magic & P2P Messenger endpoints
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/xet/magic", self._handle_xet_get_magic
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/xet/magic", self._handle_xet_set_magic
+        )
+        self.app.router.add_get(f"{API_BASE_PATH}/msg/status", self._handle_msg_status)
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/msg/identity", self._handle_msg_identity
+        )
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/msg/contacts", self._handle_msg_list_contacts
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/contacts", self._handle_msg_add_contact
+        )
+        self.app.router.add_delete(
+            f"{API_BASE_PATH}/msg/contacts/{{public_key}}",
+            self._handle_msg_remove_contact,
+        )
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/msg/rooms", self._handle_msg_list_rooms
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/rooms", self._handle_msg_create_room
+        )
+        self.app.router.add_post(f"{API_BASE_PATH}/msg/send", self._handle_msg_send)
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/attachments/send",
+            self._handle_msg_send_attachment,
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/attachments/fetch",
+            self._handle_msg_fetch_attachment,
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/workspaces/share",
+            self._handle_msg_share_workspace,
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/workspaces/accept",
+            self._handle_msg_accept_invite,
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/workspaces/file-update",
+            self._handle_msg_publish_file_update,
+        )
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/msg/history", self._handle_msg_history
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/mark-read", self._handle_msg_mark_read
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/sync-offline", self._handle_msg_sync_offline
+        )
+        self.app.router.add_get(
+            f"{API_BASE_PATH}/msg/relay", self._handle_msg_relay_status
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/relay", self._handle_msg_configure_relay
+        )
+
         # Security endpoints
         self.app.router.add_get(
             f"{API_BASE_PATH}/security/blacklist", self._handle_get_blacklist
@@ -5191,6 +5291,304 @@ class IPCServer:
                 status=500,
             )
 
+    # IPFS Handlers
+
+    async def _run_ipfs_executor(self, command: str, **kwargs: Any) -> Response:
+        """Execute an ``ipfs.*`` command via ``self.executor`` and return JSON."""
+        try:
+            result = await self.executor.execute(command, **kwargs)
+            if not result.success:
+                return web.json_response(  # type: ignore[attr-defined]
+                    ErrorResponse(
+                        error=result.error or f"{command} failed",
+                        code="IPFS_ERROR",
+                    ).model_dump(),
+                    status=400,
+                )
+            return web.json_response(result.data or {})  # type: ignore[attr-defined]
+        except Exception as e:
+            logger.exception("Error executing %s", command)
+            return web.json_response(  # type: ignore[attr-defined]
+                ErrorResponse(
+                    error=str(e),
+                    code="IPFS_ERROR",
+                ).model_dump(),
+                status=500,
+            )
+
+    async def _handle_ipfs_status(self, _request: Request) -> Response:
+        """Handle GET /api/v1/ipfs/status."""
+        return await self._run_ipfs_executor("ipfs.status")
+
+    async def _handle_ipfs_enable(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/enable."""
+        data = await request.json() if request.can_read_body else {}
+        return await self._run_ipfs_executor(
+            "ipfs.enable", probe_daemon=bool(data.get("probe_daemon", True))
+        )
+
+    async def _handle_ipfs_disable(self, _request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/disable."""
+        return await self._run_ipfs_executor("ipfs.disable")
+
+    async def _handle_ipfs_add(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/add."""
+        data = await request.json()
+        return await self._run_ipfs_executor(
+            "ipfs.add",
+            path=data.get("path"),
+            text=data.get("text"),
+            data_hex=data.get("data_hex"),
+            pin=bool(data.get("pin", False)),
+        )
+
+    async def _handle_ipfs_get(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/get."""
+        data = await request.json()
+        return await self._run_ipfs_executor(
+            "ipfs.get",
+            cid=data.get("cid"),
+            output_path=data.get("output_path"),
+        )
+
+    async def _handle_ipfs_pin(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/pin."""
+        data = await request.json()
+        return await self._run_ipfs_executor("ipfs.pin", cid=data.get("cid"))
+
+    async def _handle_ipfs_unpin(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/unpin."""
+        data = await request.json()
+        return await self._run_ipfs_executor("ipfs.unpin", cid=data.get("cid"))
+
+    async def _handle_ipfs_list_content(self, _request: Request) -> Response:
+        """Handle GET /api/v1/ipfs/content."""
+        return await self._run_ipfs_executor("ipfs.list_content")
+
+    async def _handle_ipfs_stats(self, request: Request) -> Response:
+        """Handle GET /api/v1/ipfs/stats."""
+        cid = request.query.get("cid")
+        all_stats = request.query.get("all", "false").lower() == "true"
+        return await self._run_ipfs_executor("ipfs.stats", cid=cid, all_stats=all_stats)
+
+    async def _handle_ipfs_list_peers(self, _request: Request) -> Response:
+        """Handle GET /api/v1/ipfs/peers."""
+        return await self._run_ipfs_executor("ipfs.list_peers")
+
+    async def _handle_ipfs_connect_peer(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/peers/connect."""
+        data = await request.json()
+        return await self._run_ipfs_executor(
+            "ipfs.connect_peer", multiaddr=data.get("multiaddr")
+        )
+
+    async def _handle_ipfs_disconnect_peer(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/peers/disconnect."""
+        data = await request.json()
+        return await self._run_ipfs_executor(
+            "ipfs.disconnect_peer", peer_id=data.get("peer_id")
+        )
+
+    async def _handle_ipfs_find_providers(self, request: Request) -> Response:
+        """Handle GET /api/v1/ipfs/providers."""
+        cid = request.query.get("cid")
+        return await self._run_ipfs_executor("ipfs.find_providers", cid=cid)
+
+    async def _handle_ipfs_manage_gateway(self, request: Request) -> Response:
+        """Handle POST /api/v1/ipfs/gateways."""
+        data = await request.json()
+        action = str(data.get("action", "add"))
+        cmd = "ipfs.add_gateway" if action == "add" else "ipfs.remove_gateway"
+        return await self._run_ipfs_executor(cmd, gateway_url=data.get("gateway_url"))
+
+    # XET Magic & P2P Messenger Handlers
+
+    async def _run_msg_or_xet_executor(
+        self, command: str, code: str = "MESSENGER_ERROR", **kwargs: Any
+    ) -> Response:
+        """Execute a msg.* or xet.* command and return JSON response."""
+        try:
+            result = await self.executor.execute(command, **kwargs)
+            if not result.success:
+                return web.json_response(  # type: ignore[attr-defined]
+                    ErrorResponse(
+                        error=result.error or f"{command} failed",
+                        code=code,
+                    ).model_dump(),
+                    status=400,
+                )
+            return web.json_response(result.data or {})  # type: ignore[attr-defined]
+        except Exception as e:
+            logger.exception("Error executing %s", command)
+            return web.json_response(  # type: ignore[attr-defined]
+                ErrorResponse(error=str(e), code=code).model_dump(),
+                status=500,
+            )
+
+    async def _handle_xet_get_magic(self, request: Request) -> Response:
+        """Handle GET /api/v1/xet/magic."""
+        ws_id = request.query.get("workspace_id")
+        return await self._run_msg_or_xet_executor(
+            "xet.get_magic", code="XET_MAGIC_ERROR", workspace_id=ws_id
+        )
+
+    async def _handle_xet_set_magic(self, request: Request) -> Response:
+        """Handle POST /api/v1/xet/magic."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "xet.set_magic",
+            code="XET_MAGIC_ERROR",
+            mode=str(data.get("mode", "hf_default")),
+            custom_magic=data.get("custom_magic"),
+            workspace_id=data.get("workspace_id"),
+            reject_magic_mismatch=data.get("reject_magic_mismatch"),
+        )
+
+    async def _handle_msg_status(self, _request: Request) -> Response:
+        """Handle GET /api/v1/msg/status."""
+        return await self._run_msg_or_xet_executor("msg.status")
+
+    async def _handle_msg_identity(self, _request: Request) -> Response:
+        """Handle GET /api/v1/msg/identity."""
+        return await self._run_msg_or_xet_executor("msg.identity")
+
+    async def _handle_msg_list_contacts(self, _request: Request) -> Response:
+        """Handle GET /api/v1/msg/contacts."""
+        return await self._run_msg_or_xet_executor("msg.contact_list")
+
+    async def _handle_msg_add_contact(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/contacts."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.contact_add",
+            public_key=data.get("public_key", ""),
+            alias=data.get("alias", ""),
+            trusted=bool(data.get("trusted", True)),
+            notes=str(data.get("notes", "")),
+            relay_hints=data.get("relay_hints"),
+        )
+
+    async def _handle_msg_remove_contact(self, request: Request) -> Response:
+        """Handle DELETE /api/v1/msg/contacts/{public_key}."""
+        pk = request.match_info.get("public_key", "")
+        return await self._run_msg_or_xet_executor("msg.contact_remove", public_key=pk)
+
+    async def _handle_msg_list_rooms(self, _request: Request) -> Response:
+        """Handle GET /api/v1/msg/rooms."""
+        return await self._run_msg_or_xet_executor("msg.room_list")
+
+    async def _handle_msg_create_room(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/rooms."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.room_create",
+            name=data.get("name", ""),
+            members=data.get("members"),
+            workspace_id=data.get("workspace_id"),
+        )
+
+    async def _handle_msg_send(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/send."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.send",
+            text=data.get("text", ""),
+            recipient=data.get("recipient"),
+            room_id=data.get("room_id"),
+            reply_to=data.get("reply_to"),
+        )
+
+    async def _handle_msg_send_attachment(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/attachments/send."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.send_attachment",
+            file_path=data.get("file_path", ""),
+            caption=data.get("caption", ""),
+            recipient=data.get("recipient"),
+            room_id=data.get("room_id"),
+            transport=data.get("transport"),
+        )
+
+    async def _handle_msg_fetch_attachment(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/attachments/fetch."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.fetch_attachment",
+            msg_id=data.get("msg_id", ""),
+            output_path=data.get("output_path", ""),
+        )
+
+    async def _handle_msg_share_workspace(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/workspaces/share."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.share_workspace",
+            folder_path=data.get("folder_path", ""),
+            recipient=data.get("recipient"),
+            room_id=data.get("room_id"),
+            sync_mode=data.get("sync_mode", "best_effort"),
+            include_magic_seed=bool(data.get("include_magic_seed", True)),
+        )
+
+    async def _handle_msg_accept_invite(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/workspaces/accept."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.accept_invite", msg_id=data.get("msg_id", "")
+        )
+
+    async def _handle_msg_publish_file_update(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/workspaces/file-update."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.publish_file_update",
+            workspace_id=data.get("workspace_id", ""),
+            folder_root=data.get("folder_root", ""),
+            relative_path=data.get("relative_path", ""),
+            change_type=data.get("change_type", "modified"),
+            recipient=data.get("recipient"),
+            room_id=data.get("room_id"),
+        )
+
+    async def _handle_msg_history(self, request: Request) -> Response:
+        """Handle GET /api/v1/msg/history."""
+        room_id = request.query.get("room_id")
+        limit = int(request.query.get("limit", "100"))
+        return await self._run_msg_or_xet_executor(
+            "msg.history", room_id=room_id, limit=limit
+        )
+
+    async def _handle_msg_mark_read(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/mark-read."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.mark_read", room_id=data.get("room_id", "")
+        )
+
+    async def _handle_msg_sync_offline(self, _request: Request) -> Response:
+        """Handle POST /api/v1/msg/sync-offline."""
+        return await self._run_msg_or_xet_executor("msg.sync_offline")
+
+    async def _handle_msg_relay_status(self, _request: Request) -> Response:
+        """Handle GET /api/v1/msg/relay."""
+        return await self._run_msg_or_xet_executor("msg.relay_status")
+
+    async def _handle_msg_configure_relay(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/relay."""
+        data = await request.json()
+        return await self._run_msg_or_xet_executor(
+            "msg.configure_relay",
+            enable_secure_relay=data.get("enable_secure_relay"),
+            relay_urls=data.get("relay_urls"),
+            auth_token=data.get("auth_token"),
+            secure_relay_only=data.get("secure_relay_only"),
+            trusted_relay_peers=data.get("trusted_relay_peers"),
+            enable_dht_offline_inbox=data.get("enable_dht_offline_inbox"),
+            offline_store_backend=data.get("offline_store_backend"),
+            offline_ttl_seconds=data.get("offline_ttl_seconds"),
+        )
+
     # Session Handlers
 
     async def _handle_get_global_stats(self, _request: Request) -> Response:
@@ -6023,6 +6421,12 @@ class IPCServer:
                 "folder_sync_started": EventType.XET_SYNC_PROGRESS,
                 "folder_sync_completed": EventType.XET_SYNC_PROGRESS,
                 "folder_sync_error": EventType.XET_SYNC_ERROR,
+                # IPFS events
+                "ipfs_content_added": EventType.IPFS_CONTENT_ADDED,
+                "ipfs_content_retrieved": EventType.IPFS_CONTENT_RETRIEVED,
+                "ipfs_content_pinned": EventType.IPFS_CONTENT_PINNED,
+                "ipfs_content_unpinned": EventType.IPFS_CONTENT_UNPINNED,
+                "ipfs_peer_discovered": EventType.IPFS_PEER_DISCOVERED,
                 # System events
                 "system_start": EventType.SERVICE_STARTED,
                 "system_stop": EventType.SERVICE_STOPPED,

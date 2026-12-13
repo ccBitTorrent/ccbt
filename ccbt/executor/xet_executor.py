@@ -109,6 +109,10 @@ class XetExecutor(CommandExecutor):
             return await self._cache_info(*args, **kwargs)
         if command == "xet.cache_cleanup":
             return await self._cache_cleanup(*args, **kwargs)
+        if command == "xet.get_magic":
+            return await self._get_magic(*args, **kwargs)
+        if command == "xet.set_magic":
+            return await self._set_magic(*args, **kwargs)
         return CommandResult(
             success=False,
             error=f"Unknown XET command: {command}",
@@ -1074,4 +1078,36 @@ class XetExecutor(CommandExecutor):
             return CommandResult(
                 success=False,
                 error=f"Failed to set XET workspace policy: {e}",
+            )
+
+    async def _get_magic(self, workspace_id: Optional[str] = None) -> CommandResult:
+        """Get active XET magic number profile & Hugging Face compatibility status."""
+        try:
+            data = await self.adapter.xet_get_magic(workspace_id=workspace_id)
+            return CommandResult(success=True, data=data)
+        except Exception as e:
+            return CommandResult(
+                success=False, error=f"Failed to get XET magic profile: {e}"
+            )
+
+    async def _set_magic(
+        self,
+        *,
+        mode: str = "hf_default",
+        custom_magic: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        reject_magic_mismatch: Optional[bool] = None,
+    ) -> CommandResult:
+        """Configure global or workspace XET magic number profile."""
+        try:
+            data = await self.adapter.xet_set_magic(
+                mode=mode,
+                custom_magic=custom_magic,
+                workspace_id=workspace_id,
+                reject_magic_mismatch=reject_magic_mismatch,
+            )
+            return CommandResult(success=True, data=data)
+        except Exception as e:
+            return CommandResult(
+                success=False, error=f"Failed to set XET magic profile: {e}"
             )

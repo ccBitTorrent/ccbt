@@ -13,7 +13,10 @@ Based on reference implementations:
 from __future__ import annotations
 
 import logging
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator, Optional
+
+if TYPE_CHECKING:
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +43,22 @@ class GearhashChunker:
 
     """
 
-    def __init__(self, target_size: int = TARGET_CHUNK_SIZE):
-        """Initialize chunker with target chunk size.
+    def __init__(
+        self,
+        target_size: int = TARGET_CHUNK_SIZE,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ):
+        """Initialize chunker with target chunk size and optional magic profile.
 
         Args:
             target_size: Target chunk size; must be a power of two.
                 The upstream suite uses 65536 (64 KiB). Other values
                 produce a different, non-interoperable namespace and
                 are rejected at the configuration layer.
+            magic_profile: Optional XetMagicProfile; when ``gear_xor_masks`` is
+                set (``custom_keyed`` mode), XOR-permutes all 256 Gearhash table
+                entries to randomize chunk cut boundaries for unauthorized observers.
 
         """
         if target_size <= 64 or target_size & (target_size - 1):
@@ -59,7 +70,18 @@ class GearhashChunker:
         mask = target_size - 1
         # Shift the mask all the way left (upstream chunking.rs).
         self.mask = (mask << (64 - mask.bit_length())) & _UINT64_MASK if mask else 0
-        self.gear_table = self._init_gear_table()
+        base_table = self._init_gear_table()
+        if (
+            magic_profile is not None
+            and magic_profile.gear_xor_masks is not None
+            and len(magic_profile.gear_xor_masks) == 256
+        ):
+            self.gear_table = [
+                (base_table[i] ^ magic_profile.gear_xor_masks[i]) & _UINT64_MASK
+                for i in range(256)
+            ]
+        else:
+            self.gear_table = base_table
         self._hash = 0
         self._buffer = bytearray()
 

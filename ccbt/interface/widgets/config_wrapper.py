@@ -52,6 +52,7 @@ except ImportError:
     class Select:  # type: ignore[no-redef]
         pass
 
+
 from ccbt.config.config_schema import ConfigSchema
 from ccbt.i18n import _
 from ccbt.interface.screens.config.widget_factory import (
@@ -66,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 class ConfigScreenWrapper(Container):  # type: ignore[misc]
     """Wrapper to embed config screen content in a container widget.
-    
+
     This extracts the content from existing ConfigScreen classes
     and displays it within the tabbed interface without requiring a full screen push.
     """
@@ -201,7 +202,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             elif self._config_type == "torrent" and self._info_hash:
                 # For per-torrent config, show editors container directly
                 with Vertical(id="config-editors"):
-                    yield Static(_("Per-Torrent Configuration"), id="config-editors-title")
+                    yield Static(
+                        _("Per-Torrent Configuration"), id="config-editors-title"
+                    )
                     yield Container(id="config-editors-container")
                     yield Static(id="config-editors-errors")
             else:
@@ -237,9 +240,12 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 # Update info message
                 if self._content_widget:
                     from rich.panel import Panel
+
                     self._content_widget.update(
                         Panel(
-                            _("Select a section to configure. Press Enter to edit, Escape to go back."),
+                            _(
+                                "Select a section to configure. Press Enter to edit, Escape to go back."
+                            ),
                             title=_("Global Configuration"),
                         )
                     )
@@ -255,9 +261,12 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             try:
                 if self._content_widget:
                     from rich.panel import Panel
+
                     self._content_widget.update(
                         Panel(
-                            _("Error loading configuration: {error}").format(error=str(e)),
+                            _("Error loading configuration: {error}").format(
+                                error=str(e)
+                            ),
                             title=_("Error"),
                             border_style="red",
                         )
@@ -267,7 +276,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     def _populate_global_sections(self) -> None:  # pragma: no cover
         """Populate global config sections table.
-        
+
         Uses the same sections as GlobalConfigMainScreen but displays
         them in a container widget instead of a full screen.
         """
@@ -275,18 +284,37 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             return
 
         try:
-            self._sections_table.add_columns(_("Section"), _("Description"), _("Modified"))
+            self._sections_table.add_columns(
+                _("Section"), _("Description"), _("Modified")
+            )
             self._sections_table.cursor_type = "row"
 
             # Define config sections matching GlobalConfigMainScreen
             # (matching the sections list from GlobalConfigMainScreen.on_mount)
             sections = [
-                ("network", "Network configuration (connections, timeouts, rate limits)"),
+                (
+                    "network",
+                    "Network configuration (connections, timeouts, rate limits)",
+                ),
                 ("network.protocol_v2", "BitTorrent Protocol v2 (BEP 52) settings"),
                 ("network.utp", "uTP transport protocol (BEP 29) settings"),
-                ("disk", "Disk I/O configuration (preallocation, hashing, checkpoints)"),
-                ("disk.attributes", "File attributes (BEP 47: symlinks, executable, hidden)"),
+                (
+                    "disk",
+                    "Disk I/O configuration (preallocation, hashing, checkpoints)",
+                ),
+                (
+                    "disk.attributes",
+                    "File attributes (BEP 47: symlinks, executable, hidden)",
+                ),
                 ("disk.xet", "Xet protocol (content-defined chunking) settings"),
+                (
+                    "xet_sync",
+                    "XET folder synchronization & workspace discovery settings",
+                ),
+                (
+                    "messenger",
+                    "Secure P2P messenger, blind relay, and offline inbox settings",
+                ),
                 ("strategy", "Piece selection strategy configuration"),
                 ("discovery", "Peer discovery (DHT, PEX, trackers)"),
                 ("observability", "Logging, metrics, and tracing"),
@@ -320,7 +348,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def on_data_table_row_selected(self, event: Any) -> None:  # pragma: no cover
         """Handle row selection in sections table.
-        
+
         Args:
             event: DataTable.RowSelected event
         """
@@ -338,9 +366,11 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
         except Exception as e:
             logger.debug("Error handling row selection: %s", e)
 
-    async def on_data_table_cursor_row_changed(self, event: Any) -> None:  # pragma: no cover
+    async def on_data_table_cursor_row_changed(
+        self, event: Any
+    ) -> None:  # pragma: no cover
         """Handle cursor row change in sections table.
-        
+
         Args:
             event: DataTable.CursorRowChanged event
         """
@@ -361,7 +391,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def _show_section_info(self, section: str) -> None:  # pragma: no cover
         """Show information about the selected section.
-        
+
         Args:
             section: Section name (e.g., "network", "security.ssl")
         """
@@ -385,6 +415,8 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 "disk": "Disk I/O configuration (preallocation, hashing, checkpoints)",
                 "disk.attributes": "File attributes (BEP 47: symlinks, executable, hidden)",
                 "disk.xet": "Xet protocol (content-defined chunking) settings",
+                "xet_sync": "XET folder synchronization & workspace discovery settings",
+                "messenger": "Secure P2P messenger, blind relay, and offline inbox settings",
                 "strategy": "Piece selection strategy configuration",
                 "discovery": "Peer discovery (DHT, PEX, trackers)",
                 "observability": "Logging, metrics, and tracing",
@@ -407,7 +439,12 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             table.add_row(_("Description"), description)
             table.add_row(_("Status"), _("Press Enter to configure this section"))
             table.add_row("", "")
-            table.add_row(_("Note"), _("Full configuration editing requires navigating to the Global Config screen"))
+            table.add_row(
+                _("Note"),
+                _(
+                    "Full configuration editing requires navigating to the Global Config screen"
+                ),
+            )
 
             self._content_widget.update(
                 Panel(
@@ -448,10 +485,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     def _populate_config_content(self) -> None:  # pragma: no cover
         """Populate config content based on type.
-        
+
         Maps config sub-tabs to appropriate global config sections:
         - "network" -> "network" section
-        - "bandwidth" -> "limits" section  
+        - "bandwidth" -> "limits" section
         - "storage" -> "disk" section
         - "security" -> "security" section
         - "advanced" -> shows advanced sections
@@ -482,21 +519,32 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 table.add_column(_("Value"), style="green", ratio=2)
 
                 descriptions = {
-                    "network": _("Network configuration (connections, timeouts, rate limits)"),
+                    "network": _(
+                        "Network configuration (connections, timeouts, rate limits)"
+                    ),
                     "limits": _("Rate limit configuration (global and per-torrent)"),
-                    "disk": _("Disk I/O configuration (preallocation, hashing, checkpoints)"),
+                    "disk": _(
+                        "Disk I/O configuration (preallocation, hashing, checkpoints)"
+                    ),
                     "security": _("Security settings (encryption, IP filtering, SSL)"),
                     "advanced": _("Advanced configuration (experimental features)"),
                 }
 
                 table.add_row(_("Section"), section)
-                table.add_row(_("Description"), descriptions.get(section, _("Configuration section")))
-                table.add_row(_("Status"), _("Click on 'Global' tab to configure this section"))
+                table.add_row(
+                    _("Description"),
+                    descriptions.get(section, _("Configuration section")),
+                )
+                table.add_row(
+                    _("Status"), _("Click on 'Global' tab to configure this section")
+                )
 
                 self._content_widget.update(
                     Panel(
                         table,
-                        title=_("{type} Configuration").format(type=self._config_type.title()),
+                        title=_("{type} Configuration").format(
+                            type=self._config_type.title()
+                        ),
                         border_style="blue",
                     )
                 )
@@ -505,14 +553,16 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 # Load torrent config for editing
                 self.call_later(self._load_torrent_config_for_editing)  # type: ignore[attr-defined]
             else:
-                content = _("Configuration: {type}\n\nThis configuration section is not yet fully implemented.").format(type=self._config_type)
+                content = _(
+                    "Configuration: {type}\n\nThis configuration section is not yet fully implemented."
+                ).format(type=self._config_type)
                 self._content_widget.update(content)
         except Exception as e:
             logger.debug("Error populating config content: %s", e)
 
     async def _load_section_for_editing(self, section: str) -> None:  # pragma: no cover
         """Load a section and create form inputs for editing.
-        
+
         Args:
             section: Section name (e.g., "network", "security.ssl")
         """
@@ -528,17 +578,26 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             try:
                 result = await self._command_executor.execute_command("config.get")
             except Exception as e:
-                error_msg = _("Error executing config.get command: {error}").format(error=str(e))
+                error_msg = _("Error executing config.get command: {error}").format(
+                    error=str(e)
+                )
                 logger.debug("ConfigWrapper: %s", error_msg)
                 if hasattr(self, "app"):
                     self.app.notify(error_msg, severity="error")  # type: ignore[attr-defined]
                 return
 
             if not result or not hasattr(result, "success") or not result.success:
-                error_msg = result.error if result and hasattr(result, "error") else _("Unknown error")
+                error_msg = (
+                    result.error
+                    if result and hasattr(result, "error")
+                    else _("Unknown error")
+                )
                 logger.debug("ConfigWrapper: Failed to get config: %s", error_msg)
                 if hasattr(self, "app"):
-                    self.app.notify(_("Failed to get config: {error}").format(error=error_msg), severity="error")  # type: ignore[attr-defined]
+                    self.app.notify(
+                        _("Failed to get config: {error}").format(error=error_msg),
+                        severity="error",
+                    )  # type: ignore[attr-defined]
                 return
 
             config_dict = result.data.get("config", {}) if result.data else {}
@@ -551,12 +610,20 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                     section_config = section_config[part]
                 else:
                     if hasattr(self, "app"):
-                        self.app.notify(_("Section '{section}' not found").format(section=section), severity="error")  # type: ignore[attr-defined]
+                        self.app.notify(
+                            _("Section '{section}' not found").format(section=section),
+                            severity="error",
+                        )  # type: ignore[attr-defined]
                     return
 
             if not isinstance(section_config, dict):
                 if hasattr(self, "app"):
-                    self.app.notify(_("Section '{section}' is not a configuration section").format(section=section), severity="error")  # type: ignore[attr-defined]
+                    self.app.notify(
+                        _("Section '{section}' is not a configuration section").format(
+                            section=section
+                        ),
+                        severity="error",
+                    )  # type: ignore[attr-defined]
                 return
 
             # Hide sections table and info, show editors
@@ -569,7 +636,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             editors_widget = self.query_one("#config-editors", Vertical)  # type: ignore[attr-defined]
             editors_widget.display = True
             title_widget = self.query_one("#config-editors-title", Static)  # type: ignore[attr-defined]
-            self._editors_container = self.query_one("#config-editors-container", Container)  # type: ignore[attr-defined]
+            self._editors_container = self.query_one(
+                "#config-editors-container", Container
+            )  # type: ignore[attr-defined]
             errors_widget = self.query_one("#config-editors-errors", Static)  # type: ignore[attr-defined]
 
             # Clear existing editors
@@ -633,7 +702,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
         except Exception as e:
             logger.debug("Error loading section for editing: %s", e)
             if hasattr(self, "app"):
-                self.app.notify(_("Error loading section: {error}").format(error=str(e)), severity="error")  # type: ignore[attr-defined]
+                self.app.notify(
+                    _("Error loading section: {error}").format(error=str(e)),
+                    severity="error",
+                )  # type: ignore[attr-defined]
 
     async def _load_torrent_config_for_editing(self) -> None:  # pragma: no cover
         """Load per-torrent configuration for editing."""
@@ -649,7 +721,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 return
 
             # Get editors container
-            self._editors_container = self.query_one("#config-editors-container", Container)  # type: ignore[attr-defined]
+            self._editors_container = self.query_one(
+                "#config-editors-container", Container
+            )  # type: ignore[attr-defined]
             if not self._editors_container:
                 return
 
@@ -667,7 +741,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             download_limit = status.get("download_rate_limit", 0)
             self._original_values["download_rate_limit"] = download_limit
 
-            label_dl = Static(_("Download Rate Limit (bytes/sec, 0 = unlimited):"), id="label_download_rate_limit")
+            label_dl = Static(
+                _("Download Rate Limit (bytes/sec, 0 = unlimited):"),
+                id="label_download_rate_limit",
+            )
             self._editors_container.mount(label_dl)  # type: ignore[attr-defined]
 
             editor_dl = ConfigValueEditor(
@@ -686,7 +763,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             upload_limit = status.get("upload_rate_limit", 0)
             self._original_values["upload_rate_limit"] = upload_limit
 
-            label_ul = Static(_("Upload Rate Limit (bytes/sec, 0 = unlimited):"), id="label_upload_rate_limit")
+            label_ul = Static(
+                _("Upload Rate Limit (bytes/sec, 0 = unlimited):"),
+                id="label_upload_rate_limit",
+            )
             self._editors_container.mount(label_ul)  # type: ignore[attr-defined]
 
             editor_ul = ConfigValueEditor(
@@ -705,7 +785,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             priority = status.get("priority", 0)
             self._original_values["priority"] = priority
 
-            label_prio = Static(_("Priority (0 = normal, 1 = high, -1 = low):"), id="label_priority")
+            label_prio = Static(
+                _("Priority (0 = normal, 1 = high, -1 = low):"), id="label_priority"
+            )
             self._editors_container.mount(label_prio)  # type: ignore[attr-defined]
 
             editor_prio = ConfigValueEditor(
@@ -723,7 +805,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             # Update title
             title_widget = self.query_one("#config-editors-title", Static)  # type: ignore[attr-defined]
             torrent_name = status.get("name", _("Unknown"))[:30]
-            title_widget.update(_("Per-Torrent Configuration: {name}").format(name=torrent_name))
+            title_widget.update(
+                _("Per-Torrent Configuration: {name}").format(name=torrent_name)
+            )
 
             # Clear errors
             errors_widget = self.query_one("#config-editors-errors", Static)  # type: ignore[attr-defined]
@@ -744,7 +828,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
         except Exception as e:
             logger.debug("Error loading torrent config for editing: %s", e)
             if hasattr(self, "app"):
-                self.app.notify(_("Error loading torrent config: {error}").format(error=str(e)), severity="error")  # type: ignore[attr-defined]
+                self.app.notify(
+                    _("Error loading torrent config: {error}").format(error=str(e)),
+                    severity="error",
+                )  # type: ignore[attr-defined]
 
     async def action_save_config(self) -> None:  # pragma: no cover
         """Save configuration using executor."""
@@ -774,9 +861,13 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
         if validation_errors:
             error_text = "\n".join(f"[red]•[/red] {err}" for err in validation_errors)
-            errors_widget.update(f"[red]Validation errors (fix before saving):[/red]\n{error_text}")
+            errors_widget.update(
+                f"[red]Validation errors (fix before saving):[/red]\n{error_text}"
+            )
             if hasattr(self, "app"):
-                self.app.notify(_("Please fix validation errors before saving"), severity="error")  # type: ignore[attr-defined]
+                self.app.notify(
+                    _("Please fix validation errors before saving"), severity="error"
+                )  # type: ignore[attr-defined]
             return
 
         try:
@@ -797,9 +888,13 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
             if parse_errors:
                 error_text = "\n".join(f"[red]•[/red] {err}" for err in parse_errors)
-                errors_widget.update(f"[red]Parse errors (fix before saving):[/red]\n{error_text}")
+                errors_widget.update(
+                    f"[red]Parse errors (fix before saving):[/red]\n{error_text}"
+                )
                 if hasattr(self, "app"):
-                    self.app.notify(_("Please fix parse errors before saving"), severity="error")  # type: ignore[attr-defined]
+                    self.app.notify(
+                        _("Please fix parse errors before saving"), severity="error"
+                    )  # type: ignore[attr-defined]
                 return
 
             # Handle per-torrent config differently
@@ -808,7 +903,10 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 save_results = []
 
                 # Set rate limits if changed
-                if "download_rate_limit" in edited_values or "upload_rate_limit" in edited_values:
+                if (
+                    "download_rate_limit" in edited_values
+                    or "upload_rate_limit" in edited_values
+                ):
                     download_kib = edited_values.get("download_rate_limit", 0) // 1024
                     upload_kib = edited_values.get("upload_rate_limit", 0) // 1024
 
@@ -842,17 +940,28 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
                 if all_success:
                     # Per-torrent configs don't require daemon restart (they're immediate)
-                    update_result = type("Result", (), {"success": True, "data": {"restart_required": False}})()
+                    update_result = type(
+                        "Result",
+                        (),
+                        {"success": True, "data": {"restart_required": False}},
+                    )()
                     if hasattr(self, "app"):
-                        self.app.notify(_("Per-torrent configuration saved successfully"), severity="success")  # type: ignore[attr-defined]
+                        self.app.notify(
+                            _("Per-torrent configuration saved successfully"),
+                            severity="success",
+                        )  # type: ignore[attr-defined]
                 else:
                     errors = [
                         f"{name}: {result.error if result and hasattr(result, 'error') else 'Unknown error'}"
                         for name, result in save_results
-                        if not (result and hasattr(result, "success") and result.success)
+                        if not (
+                            result and hasattr(result, "success") and result.success
+                        )
                     ]
                     error_msg = "; ".join(errors)
-                    update_result = type("Result", (), {"success": False, "error": error_msg})()
+                    update_result = type(
+                        "Result", (), {"success": False, "error": error_msg}
+                    )()
             else:
                 # Global config - build config update dict with nested structure
                 section_parts = self._selected_section.split(".")
@@ -865,27 +974,51 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
                 # Save via executor
                 update_result = await self._command_executor.execute_command(
-                    "config.update",
-                    config_dict=config_update
+                    "config.update", config_dict=config_update
                 )
 
-            if update_result and hasattr(update_result, "success") and update_result.success:
-                restart_required = update_result.data.get("restart_required", False) if update_result.data else False
+            if (
+                update_result
+                and hasattr(update_result, "success")
+                and update_result.success
+            ):
+                restart_required = (
+                    update_result.data.get("restart_required", False)
+                    if update_result.data
+                    else False
+                )
                 if restart_required:
                     if hasattr(self, "app"):
                         from rich.panel import Panel
                         from rich.text import Text
+
                         restart_msg = Text()
-                        restart_msg.append(_("Configuration saved successfully.\n"), style="green")
-                        restart_msg.append(_("⚠️  Daemon restart required to apply changes.\n"), style="yellow")
-                        restart_msg.append(_("Use 'btbt daemon restart' or restart the daemon manually."), style="dim")
+                        restart_msg.append(
+                            _("Configuration saved successfully.\n"), style="green"
+                        )
+                        restart_msg.append(
+                            _("⚠️  Daemon restart required to apply changes.\n"),
+                            style="yellow",
+                        )
+                        restart_msg.append(
+                            _(
+                                "Use 'btbt daemon restart' or restart the daemon manually."
+                            ),
+                            style="dim",
+                        )
                         self.app.notify(  # type: ignore[attr-defined]
-                            Panel(restart_msg, title=_("Restart Required"), border_style="yellow"),
+                            Panel(
+                                restart_msg,
+                                title=_("Restart Required"),
+                                border_style="yellow",
+                            ),
                             severity="warning",
                             timeout=10.0,
                         )
                 elif hasattr(self, "app"):
-                    self.app.notify(_("Configuration saved successfully"), severity="success")  # type: ignore[attr-defined]
+                    self.app.notify(
+                        _("Configuration saved successfully"), severity="success"
+                    )  # type: ignore[attr-defined]
 
                 # Update original values
                 self._original_values.update(edited_values)
@@ -904,13 +1037,23 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
                 errors_widget = self.query_one("#config-editors-errors", Static)  # type: ignore[attr-defined]
                 errors_widget.update(_("Configuration saved successfully!"))
             else:
-                error_msg = update_result.error if update_result and hasattr(update_result, "error") else _("Unknown error")
+                error_msg = (
+                    update_result.error
+                    if update_result and hasattr(update_result, "error")
+                    else _("Unknown error")
+                )
                 if hasattr(self, "app"):
-                    self.app.notify(_("Failed to save config: {error}").format(error=error_msg), severity="error")  # type: ignore[attr-defined]
+                    self.app.notify(
+                        _("Failed to save config: {error}").format(error=error_msg),
+                        severity="error",
+                    )  # type: ignore[attr-defined]
         except Exception as e:
             logger.debug("Error saving config: %s", e)
             if hasattr(self, "app"):
-                self.app.notify(_("Error saving configuration: {error}").format(error=str(e)), severity="error")  # type: ignore[attr-defined]
+                self.app.notify(
+                    _("Error saving configuration: {error}").format(error=str(e)),
+                    severity="error",
+                )  # type: ignore[attr-defined]
 
     async def action_cancel_editing(self) -> None:  # pragma: no cover
         """Cancel editing and return to section list."""
@@ -950,7 +1093,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def on_input_changed(self, event: Any) -> None:  # pragma: no cover
         """Handle input value changes for real-time validation.
-        
+
         Args:
             event: Input.Changed event
         """
@@ -1009,7 +1152,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def on_checkbox_changed(self, event: Any) -> None:  # pragma: no cover
         """Handle checkbox value changes.
-        
+
         Args:
             event: Checkbox.Changed event
         """
@@ -1047,7 +1190,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def on_select_changed(self, event: Any) -> None:  # pragma: no cover
         """Handle select value changes.
-        
+
         Args:
             event: Select.Changed event
         """
@@ -1085,7 +1228,7 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
     async def on_input_submitted(self, event: Any) -> None:  # pragma: no cover
         """Handle input submission (Enter key).
-        
+
         Args:
             event: Input.Submitted event
         """
@@ -1110,7 +1253,9 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
             if is_valid:
                 # Move focus to next editor or save button
                 editors_list = list(self._editors.items())
-                current_idx = next((i for i, (k, _) in enumerate(editors_list) if k == option_key), -1)
+                current_idx = next(
+                    (i for i, (k, _) in enumerate(editors_list) if k == option_key), -1
+                )
 
                 if current_idx >= 0 and current_idx < len(editors_list) - 1:
                     # Focus next editor
@@ -1152,4 +1297,3 @@ class ConfigScreenWrapper(Container):  # type: ignore[misc]
 
         except Exception as e:
             logger.debug("Error updating validation errors: %s", e)
-

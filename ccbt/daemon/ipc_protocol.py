@@ -83,6 +83,12 @@ class EventType(str, Enum):
     XET_SYNC_PROGRESS = "xet_sync_progress"
     XET_SYNC_ERROR = "xet_sync_error"
     XET_METADATA_READY = "xet_metadata_ready"
+    # IPFS events
+    IPFS_CONTENT_ADDED = "ipfs_content_added"
+    IPFS_CONTENT_RETRIEVED = "ipfs_content_retrieved"
+    IPFS_CONTENT_PINNED = "ipfs_content_pinned"
+    IPFS_CONTENT_UNPINNED = "ipfs_content_unpinned"
+    IPFS_PEER_DISCOVERED = "ipfs_peer_discovered"
 
 
 class StatusResponse(BaseModel):

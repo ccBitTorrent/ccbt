@@ -24,7 +24,7 @@ class FakeExecutor:
     async def execute_command(self, command, *args, **kwargs):
         self.calls.append((command, kwargs))
         from types import SimpleNamespace
-        data = {"info_hash": HASH_A, "folders": [], "stats": {"total_chunks": 10, "unique_chunks": 8, "dedup_ratio": 1.25}}
+        data = {"info_hash": HASH_A, "cid": "bafkreitestcid1234567890", "folder_key": "ws1", "folders": [], "stats": {"total_chunks": 10, "unique_chunks": 8, "dedup_ratio": 1.25}}
         return SimpleNamespace(success=True, error=None, data=data)
     # alias used by screens calling .execute
     async def execute(self, command, *args, **kwargs): return await self.execute_command(command, *args, **kwargs)
@@ -61,6 +61,13 @@ class FakeDataProvider:
     async def list_xet_folders(self): return [{"folder_key": "ws1", "folder_path": "/data/shared", "sync_mode": "best_effort", "status": {"status": "syncing", "connected_peers": 2, "sync_progress": 0.5}}]
     async def get_xet_folder_status(self, k): return (await self.list_xet_folders())[0]
     async def get_xet_discovery_status(self): return {"mechanisms": {"dht": "enabled"}}
+    async def get_ipfs_status(self): return {"enabled": True, "mode": "embedded_gateway", "state": "connected", "daemon_connected": False, "local_fallback_active": True, "api_url": "http://127.0.0.1:5001", "gateway_urls": ["https://ipfs.io/ipfs/"], "peer_count": 1, "content_count": 1, "pinned_count": 1, "total_bytes": 1024}
+    async def list_ipfs_content(self): return [{"cid": "bafkreitestcid1234567890", "name": "readme.txt", "size": 1024, "blocks_count": 1, "links_count": 0, "pinned": True, "is_dir": False, "last_accessed": 1.0}]
+    async def list_ipfs_peers(self): return [{"peer_id": "12D3KooWTestPeer", "multiaddr": "/ip4/104.131.131.82/tcp/4001/p2p/12D3KooWTestPeer", "protocols": ["/ipfs/bitswap/1.2.0"], "bytes_sent": 128, "bytes_received": 256}]
+    async def get_messenger_status(self): return {"enabled": True, "started": True, "identity": {"public_key": "a" * 64, "safety_fingerprint": "1111-2222-3333-4444-5555-6666-7777-8888", "relay_mailbox_tag": "b" * 32, "bep44_inbox_target": "c" * 40, "cipher_suite": "chacha20_poly1305", "forward_secrecy": True, "secure_relay_only": False}, "contacts_count": 1, "rooms_count": 1, "unread_total": 0, "online_peers_count": 1, "attachment_transport": "auto", "encrypt_attachments": True, "enable_live_file_updates": True, "relay": {"enable_secure_relay": False, "secure_relay_urls": [], "secure_relay_only": False, "allows_direct_transport": True, "enable_dht_offline_inbox": True, "offline_store_backend": "auto", "offline_ttl_seconds": 604800, "pushed_count": 0, "pulled_count": 0}, "xet_magic": {"default": {"mode": "hf_default", "profile_id": "hf", "is_hf_compatible": True}}}
+    async def list_messenger_contacts(self): return [{"public_key": "b" * 64, "alias": "Alice", "trusted": True, "relay_hints": [], "last_seen": 1.0}]
+    async def list_messenger_rooms(self): return [{"room_id": "dm-alice", "name": "Alice", "room_type": "direct", "workspace_id": None, "magic_profile_id": "hf", "members": ["a" * 64, "b" * 64], "unread_count": 0, "updated_at": 1.0}]
+    async def list_messenger_messages(self, room_id=None, limit=80): return [{"msg_id": "m1", "room_id": "dm-alice", "sender_pk": "b" * 64, "recipient_pk": "a" * 64, "ts": 1.0, "direction": "inbound", "transport": "bep10_direct", "status": "received", "content_type": "application/json", "payload": {"type": "chat.text", "text": "Hello over E2EE!"}}]
     async def get_per_torrent_performance(self, h): return {}
     async def get_torrent_piece_availability(self, h): return [1, 2, 3]
 

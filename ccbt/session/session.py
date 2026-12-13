@@ -7900,6 +7900,81 @@ class AsyncSessionManager:
         """Return the session DHT client for cold tonic link discovery, or None."""
         return getattr(self, "dht_client", None)
 
+    def get_ipfs_protocol_instance(
+        self, *, create_if_missing: bool = False
+    ) -> Optional[Any]:
+        """Return the registered ``IPFSProtocol`` instance, optionally creating it."""
+        from ccbt.protocols.base import ProtocolManager, ProtocolType
+        from ccbt.protocols.ipfs import IPFSProtocol
+
+        if self.protocol_manager is not None:
+            existing = self.protocol_manager.get_protocol(ProtocolType.IPFS)
+            if isinstance(existing, IPFSProtocol):
+                return existing
+
+        if not create_if_missing:
+            return None
+
+        if self.protocol_manager is None:
+            self.protocol_manager = ProtocolManager()
+        ipfs_protocol = IPFSProtocol(
+            session_manager=self,
+            enable_local_fallback=True,
+        )
+        ipfs_protocol.configure_from_config(self.config)
+        ipfs_protocol.activate_embedded()
+        self.protocol_manager.register_protocol(ipfs_protocol)
+        return ipfs_protocol
+
+    async def enable_ipfs_protocol(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Ensure IPFS protocol is active and optionally probe Kubo RPC."""
+        ipfs_protocol = self.get_ipfs_protocol_instance(create_if_missing=True)
+        if ipfs_protocol is None:
+            msg = "Failed to initialize IPFSProtocol instance"
+            raise RuntimeError(msg)
+        if probe_daemon:
+            await ipfs_protocol.start_managed(probe_timeout=1.5)
+        else:
+            ipfs_protocol.activate_embedded()
+        return ipfs_protocol.get_status_summary()
+
+    def get_messenger_service(self) -> Any:
+        """Return or lazily initialize the session's ``P2PMessengerService``."""
+        from ccbt.messenger.service import P2PMessengerService
+        from ccbt.storage.xet_magic import get_xet_magic_registry
+
+        get_xet_magic_registry().configure_from_config(self.config)
+        svc = getattr(self, "_messenger_service", None)
+        if svc is None:
+            ipfs_proto = self.get_ipfs_protocol_instance(create_if_missing=False)
+            svc = P2PMessengerService(
+                config=self.config,
+                ipfs_protocol=ipfs_proto,
+            )
+            self._messenger_service = svc
+        else:
+            ipfs_proto = self.get_ipfs_protocol_instance(create_if_missing=False)
+            if ipfs_proto is not None:
+                svc.set_ipfs_protocol(ipfs_proto)
+        return svc
+
+    async def disable_ipfs_protocol(self) -> dict[str, Any]:
+        """Stop IPFS protocol runtime while preserving persisted pin/block store."""
+        ipfs_protocol = self.get_ipfs_protocol_instance(create_if_missing=False)
+        if ipfs_protocol is not None:
+            await ipfs_protocol.stop()
+            return ipfs_protocol.get_status_summary()
+        return {
+            "enabled": False,
+            "daemon_connected": False,
+            "local_fallback_active": False,
+            "mode": "disconnected",
+            "state": "disconnected",
+            "peer_count": 0,
+            "content_count": 0,
+            "pinned_count": 0,
+        }
+
     async def start(self) -> None:
         """Start the async session manager.
 
@@ -8212,6 +8287,25 @@ class AsyncSessionManager:
             except Exception:
                 self.logger.warning(
                     "Failed to register XET protocol with protocol manager",
+                    exc_info=True,
+                )
+
+            try:
+                from ccbt.protocols.base import ProtocolType
+                from ccbt.protocols.ipfs import IPFSProtocol
+
+                if self.protocol_manager.get_protocol(ProtocolType.IPFS) is None:
+                    ipfs_protocol = IPFSProtocol(
+                        session_manager=self,
+                        enable_local_fallback=True,
+                    )
+                    ipfs_protocol.configure_from_config(self.config)
+                    ipfs_protocol.activate_embedded()
+                    self.protocol_manager.register_protocol(ipfs_protocol)
+                    self.logger.info("IPFS protocol registered with protocol manager")
+            except Exception:
+                self.logger.warning(
+                    "Failed to register IPFS protocol with protocol manager",
                     exc_info=True,
                 )
 

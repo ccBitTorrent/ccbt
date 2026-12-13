@@ -41,6 +41,7 @@ from rich.table import Table
 from ccbt.config.config import get_config
 from ccbt.i18n import _
 from ccbt.i18n.manager import TranslationManager
+from ccbt.interface.bindings import footer_bindings, primary_footer_bindings
 from ccbt.interface.commands.executor import CommandExecutor
 from ccbt.interface.content_load import schedule_widget_worker
 from ccbt.interface.reactive_bridge import (
@@ -59,9 +60,9 @@ from ccbt.interface.screens.config.torrent_config import (
     PerTorrentConfigMainScreen,
 )
 from ccbt.interface.screens.config.utp import UTPConfigScreen
-from ccbt.interface.bindings import footer_bindings, primary_footer_bindings
-from ccbt.interface.textual_guard import ensure_textual_version, textual_version
 from ccbt.interface.screens.dialogs import AddTorrentScreen, QuickAddTorrentScreen
+from ccbt.interface.screens.monitoring.alerts import AlertsDashboardScreen
+from ccbt.interface.screens.monitoring.disk_io import DiskIOMetricsScreen
 from ccbt.interface.screens.monitoring.domains import (
     CasHubManagementScreen,
     CheckpointsManagementScreen,
@@ -71,9 +72,6 @@ from ccbt.interface.screens.monitoring.domains import (
     SessionManagementScreen,
     TorrentAdvancedScreen,
 )
-from ccbt.interface.screens.monitoring.xet_share import XetShareScreen
-from ccbt.interface.screens.monitoring.alerts import AlertsDashboardScreen
-from ccbt.interface.screens.monitoring.disk_io import DiskIOMetricsScreen
 from ccbt.interface.screens.monitoring.historical import HistoricalTrendsScreen
 from ccbt.interface.screens.monitoring.ipfs import IPFSManagementScreen
 from ccbt.interface.screens.monitoring.metrics_explorer import MetricsExplorerScreen
@@ -89,10 +87,13 @@ from ccbt.interface.screens.monitoring.system_resources import SystemResourcesSc
 from ccbt.interface.screens.monitoring.tracker import TrackerMetricsScreen
 from ccbt.interface.screens.monitoring.xet import XetManagementScreen
 from ccbt.interface.screens.monitoring.xet_folder_sync import XetFolderSyncScreen
+from ccbt.interface.screens.monitoring.xet_share import XetShareScreen
+from ccbt.interface.screens.monitoring.messenger import MessengerScreen
 from ccbt.interface.screens.utility import (
     HelpScreen,
     NavigationMenuScreen,
 )
+from ccbt.interface.textual_guard import ensure_textual_version, textual_version
 from ccbt.interface.widgets import (
     GraphsSectionContainer,
     MainTabsContainer,
@@ -625,7 +626,9 @@ class TerminalDashboard(App):  # type: ignore[misc]
     selected_torrent_peers: reactive = reactive([], layout=False, always_update=True)  # type: ignore[assignment]
     selected_torrent_files: reactive = reactive([], layout=False, always_update=True)  # type: ignore[assignment]
     selected_torrent_trackers: reactive = reactive([], layout=False, always_update=True)  # type: ignore[assignment]
-    selected_torrent_piece_health: reactive = reactive({}, layout=False, always_update=True)  # type: ignore[assignment]
+    selected_torrent_piece_health: reactive = reactive(
+        {}, layout=False, always_update=True
+    )  # type: ignore[assignment]
     aggressive_discovery_status: reactive = reactive(None, layout=False)  # type: ignore[assignment]
     global_kpis: reactive = reactive({}, layout=False, always_update=True)  # type: ignore[assignment]
     dht_health_summary: reactive = reactive({}, layout=False, always_update=True)  # type: ignore[assignment]
@@ -781,9 +784,7 @@ class TerminalDashboard(App):  # type: ignore[misc]
                         "Daemon IPC unreachable during adapter start; retrying via poll"
                     )
                 else:
-                    logger.debug(
-                        "Daemon adapter start failed: %s", exc, exc_info=True
-                    )
+                    logger.debug("Daemon adapter start failed: %s", exc, exc_info=True)
         self._adapter_ready = True
 
     def _format_bindings_display(self) -> Any:  # pragma: no cover
@@ -813,7 +814,9 @@ class TerminalDashboard(App):  # type: ignore[misc]
             ],
             _("Protocols (Ctrl+)"): [
                 ("Ctrl+X", _("Xet management")),
-                ("Ctrl+I", _("IPFS management")),
+                ("Ctrl+F", _("XET folder sync")),
+                ("Ctrl+Shift+S", _("XET share / tonic")),
+                ("Ctrl+Y", _("IPFS management")),
                 ("Ctrl+S", _("SSL config")),
                 ("Ctrl+P", _("Proxy config")),
                 ("Ctrl+R", _("Scrape results")),
@@ -821,7 +824,7 @@ class TerminalDashboard(App):  # type: ignore[misc]
                 ("Ctrl+U", _("uTP config")),
             ],
             _("Navigation"): [
-                ("Ctrl+M", _("Navigation menu")),
+                ("F2", _("Navigation menu")),
                 ("?", _("Help screen")),
             ],
             _("General"): [
@@ -914,6 +917,7 @@ class TerminalDashboard(App):  # type: ignore[misc]
         ("ctrl+x", "xet_management", _("Xet")),
         ("ctrl+f", "xet_folder_sync", _("XET Folders")),
         ("ctrl+y", "ipfs_management", _("IPFS")),
+        ("ctrl+g", "messenger", _("Messenger")),
         ("ctrl+s", "ssl_config", _("SSL Config")),
         ("ctrl+p", "proxy_config", _("Proxy Config")),
         ("ctrl+r", "scrape_results", _("Scrape Results")),
@@ -2005,7 +2009,9 @@ class TerminalDashboard(App):  # type: ignore[misc]
         with contextlib.suppress(Exception):
             fan_out_app_reactives(self)
 
-    def _apply_snapshot_aux_metrics(self, snapshot: dict[str, Any]) -> None:  # pragma: no cover
+    def _apply_snapshot_aux_metrics(
+        self, snapshot: dict[str, Any]
+    ) -> None:  # pragma: no cover
         """Push optional ui/snapshot aux metrics into App reactives for graph panels."""
         system_metrics = snapshot.get("system_metrics")
         if isinstance(system_metrics, dict) and system_metrics:
@@ -2164,9 +2170,7 @@ class TerminalDashboard(App):  # type: ignore[misc]
                         if not self._set_reactive("rate_samples", rate_samples):
                             self.watch_rate_samples(rate_samples)
                         self._apply_snapshot_aux_metrics(snapshot)
-                        if torrents_list and hasattr(
-                            self._data_provider, "seed_cache"
-                        ):
+                        if torrents_list and hasattr(self._data_provider, "seed_cache"):
                             self._data_provider.seed_cache(
                                 "torrent_list",
                                 torrents_list,
@@ -2218,14 +2222,20 @@ class TerminalDashboard(App):  # type: ignore[misc]
                 if torrents_list:
                     stats = _derive_global_stats_from_torrents(torrents_list)
                 elif all_status:
-                    stats = _derive_global_stats_from_torrents(list(all_status.values()))
+                    stats = _derive_global_stats_from_torrents(
+                        list(all_status.values())
+                    )
                 else:
                     try:
                         stats_result = await asyncio.wait_for(
                             self._data_provider.get_global_stats(),
                             timeout=poll_timeout,
                         )
-                    except (asyncio.TimeoutError, TimeoutError, Exception) as stats_error:
+                    except (
+                        asyncio.TimeoutError,
+                        TimeoutError,
+                        Exception,
+                    ) as stats_error:
                         logger.debug("Poll: get_global_stats failed: %s", stats_error)
                         stats_result = stats_error
 
@@ -3384,8 +3394,7 @@ class TerminalDashboard(App):  # type: ignore[misc]
                 "_stale": False,
             }
             for t in torrents_list
-            if isinstance(t, dict)
-            and (t.get("info_hash") or t.get("info_hash_hex"))
+            if isinstance(t, dict) and (t.get("info_hash") or t.get("info_hash_hex"))
         }
 
         self._apply_poll_results(stats, all_status)
@@ -3407,7 +3416,9 @@ class TerminalDashboard(App):  # type: ignore[misc]
         # Note: Update new tabbed interface screens instead of legacy widget
         torrents_override = list((getattr(self, "_last_status", None) or {}).values())
 
-        def _schedule_screen_refresh(screen: Any, override: list[dict[str, Any]]) -> None:
+        def _schedule_screen_refresh(
+            screen: Any, override: list[dict[str, Any]]
+        ) -> None:
             if hasattr(screen, "_paint_torrent_list"):
                 with contextlib.suppress(Exception):
                     screen._paint_torrent_list(override)  # type: ignore[attr-defined]
@@ -3886,6 +3897,12 @@ class TerminalDashboard(App):  # type: ignore[misc]
         if options.get("xet_compression_enabled") is not None:
             cfg.disk.xet_compression_enabled = bool(options["xet_compression_enabled"])
 
+        # Apply IPFS options
+        if options.get("enable_ipfs"):
+            cfg.ipfs.enable_ipfs = True
+        if options.get("ipfs_pin") is not None:
+            cfg.ipfs.enable_pinning = bool(options["ipfs_pin"])
+
         # Apply uTP options
         if options.get("enable_utp"):
             cfg.network.enable_utp = True
@@ -3948,7 +3965,89 @@ class TerminalDashboard(App):  # type: ignore[misc]
             path_or_magnet = path_or_magnet.strip('"').strip("'")
 
         # Log the addition attempt
-        self._log_write(f"Adding torrent: {path_or_magnet[:50]}...")
+        self._log_write(f"Adding input: {path_or_magnet[:50]}...")
+
+        # Multi-protocol intake: handle IPFS URIs/CIDs and XET .tonic / tonic?: links directly
+        from ccbt.storage.ipfs_store import looks_like_ipfs_input
+
+        if options.get("enable_ipfs") and self._command_executor:
+            await self._command_executor.execute_command(
+                "ipfs.enable", probe_daemon=True
+            )
+
+        if self._command_executor and looks_like_ipfs_input(path_or_magnet):
+            out_dir = options.get("output")
+            res = await self._command_executor.execute_command(
+                "ipfs.get",
+                cid=path_or_magnet,
+                output_path=str(out_dir) if out_dir else None,
+            )
+            if res and res.success:
+                cid = (res.data or {}).get("cid", path_or_magnet)
+                if options.get("ipfs_pin"):
+                    await self._command_executor.execute_command("ipfs.pin", cid=cid)
+                if self._data_provider and hasattr(
+                    self._data_provider, "invalidate_cache"
+                ):
+                    self._data_provider.invalidate_cache("ipfs_status")
+                    self._data_provider.invalidate_cache("ipfs_content")
+                self._log_write(
+                    style_policy.markup(
+                        f"Retrieved IPFS content {cid}",
+                        style_policy.SUCCESS_STYLE,
+                    )
+                )
+            else:
+                self._log_write(
+                    style_policy.markup(
+                        f"Failed to retrieve IPFS content: {getattr(res, 'error', 'unknown')}",
+                        style_policy.ERROR_STYLE,
+                    )
+                )
+            return
+
+        if self._command_executor and (
+            path_or_magnet.startswith("tonic?:")
+            or path_or_magnet.lower().endswith(".tonic")
+        ):
+            xet_kwargs: dict[str, Any] = {}
+            out_dir = options.get("output")
+            if path_or_magnet.startswith("tonic?:"):
+                xet_kwargs["tonic_link"] = path_or_magnet
+                xet_kwargs["folder_path"] = (
+                    str(out_dir)
+                    if out_dir
+                    else str(Path("downloads") / "xet_workspace")
+                )
+            else:
+                xet_kwargs["tonic_file"] = path_or_magnet
+                xet_kwargs["folder_path"] = (
+                    str(out_dir)
+                    if out_dir
+                    else str(Path(path_or_magnet).with_suffix(""))
+                )
+            res = await self._command_executor.execute_command(
+                "xet.add_xet_folder", **xet_kwargs
+            )
+            if res and res.success:
+                if self._data_provider and hasattr(
+                    self._data_provider, "invalidate_cache"
+                ):
+                    self._data_provider.invalidate_cache("xet_folders")
+                self._log_write(
+                    style_policy.markup(
+                        f"Added XET workspace {(res.data or {}).get('folder_key', '')}",
+                        style_policy.SUCCESS_STYLE,
+                    )
+                )
+            else:
+                self._log_write(
+                    style_policy.markup(
+                        f"Failed to add XET workspace: {getattr(res, 'error', 'unknown')}",
+                        style_policy.ERROR_STYLE,
+                    )
+                )
+            return
 
         # UI FEATURE: Check for checkpoint if resume not explicitly set
         # SKIP for magnet links - they can't be parsed as files
@@ -4890,7 +4989,6 @@ class TerminalDashboard(App):  # type: ignore[misc]
                 )
             )
 
-
     async def action_quick_add_torrent(self) -> None:  # pragma: no cover
         await self.push_screen(QuickAddTorrentScreen(self.session, self))  # type: ignore[attr-defined]
 
@@ -4903,14 +5001,18 @@ class TerminalDashboard(App):  # type: ignore[misc]
     async def action_remove_torrent(self) -> None:  # pragma: no cover
         ih = self._get_selected_info_hash()
         if ih:
-            result = await self._command_executor.execute_command("torrent.remove", info_hash=ih)
+            result = await self._command_executor.execute_command(
+                "torrent.remove", info_hash=ih
+            )
             if result and getattr(result, "success", False):
                 self._schedule_poll()
 
     async def action_force_announce_torrent(self) -> None:  # pragma: no cover
         ih = self._get_selected_info_hash()
         if ih:
-            await self._command_executor.execute_command("torrent.force_announce", info_hash=ih)
+            await self._command_executor.execute_command(
+                "torrent.force_announce", info_hash=ih
+            )
 
     async def action_peer_diagnostics(self) -> None:  # pragma: no cover
         await self.push_screen(PeerDiagnosticsScreen(self.session))  # type: ignore[attr-defined]
@@ -4935,6 +5037,10 @@ class TerminalDashboard(App):  # type: ignore[misc]
 
     async def action_xet_share(self) -> None:  # pragma: no cover
         await self.push_screen(XetShareScreen(self.session))  # type: ignore[attr-defined]
+
+    async def action_messenger(self) -> None:  # pragma: no cover
+        """Open full-screen Secure P2P Messenger & Relay screen."""
+        await self.push_screen(MessengerScreen(self.session))  # type: ignore[attr-defined]
 
     async def action_global_config(self) -> None:  # pragma: no cover
         """Open global configuration screen."""
@@ -6165,6 +6271,7 @@ def run_dashboard(  # pragma: no cover
     Raises:
         ValueError: If session is not a DaemonInterfaceAdapter
     """
+
     def _run_app(app_instance: TerminalDashboard) -> None:
         if dev_mode:
             # Enable dev mode via environment variable (Textual checks this)
