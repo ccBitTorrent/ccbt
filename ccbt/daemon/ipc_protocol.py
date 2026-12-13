@@ -83,6 +83,12 @@ class EventType(str, Enum):
     XET_SYNC_PROGRESS = "xet_sync_progress"
     XET_SYNC_ERROR = "xet_sync_error"
     XET_METADATA_READY = "xet_metadata_ready"
+    # IPFS events
+    IPFS_CONTENT_ADDED = "ipfs_content_added"
+    IPFS_CONTENT_RETRIEVED = "ipfs_content_retrieved"
+    IPFS_CONTENT_PINNED = "ipfs_content_pinned"
+    IPFS_CONTENT_UNPINNED = "ipfs_content_unpinned"
+    IPFS_PEER_DISCOVERED = "ipfs_peer_discovered"
 
 
 class StatusResponse(BaseModel):
@@ -227,6 +233,7 @@ class TorrentStatusResponse(BaseModel):
     total_size: int = Field(0, description="Total size in bytes")
     downloaded: int = Field(0, description="Downloaded bytes")
     uploaded: int = Field(0, description="Uploaded bytes")
+    left: int = Field(0, description="Remaining bytes to download")
     is_private: bool = Field(False, description="Whether torrent is private (BEP 27)")
     output_dir: Optional[str] = Field(
         None, description="Output directory where files are saved"
@@ -1218,6 +1225,9 @@ class DHTQueryMetricsResponse(BaseModel):
     last_zero_node_lookup_at: float = Field(
         0.0,
         description="Timestamp of the last lookup that queried zero nodes",
+    )
+    bound_port: int = Field(
+        0, description="Actual UDP port the DHT client is bound to (0 = unknown)"
     )
 
 

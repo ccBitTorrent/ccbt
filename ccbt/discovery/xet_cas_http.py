@@ -18,6 +18,7 @@ file hash must match the request.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -225,15 +226,13 @@ class CasHttpClient:
         return shard is not None and shard.chunk_dedup_query(chunk_hash)
 
     # ------------------------------------------------------------ upload
-    async def upload_xorb(self, xorb: Xorb) -> bool:
-        """Upload a xorb; returns was_inserted."""
-        xorb_hash = xorb.get_xorb_hash()
-        body = xorb.serialize(compress=True)
-        # Server recomputes identity from chunk headers; our serialized
-        # form must hash to the URL hash.
-        if Xorb.deserialize(body).get_xorb_hash() != xorb_hash:
-            msg = "serialized xorb does not round-trip to its hash"
-            raise CasHttpError(msg)
+    async def upload_serialized_xorb(self, xorb_hash: bytes, body: bytes) -> bool:
+        """Upload an already-serialized xorb body after structural header check."""
+        try:
+            Xorb.chunk_byte_ranges(body)
+        except ValueError as e:
+            msg = f"serialized xorb has invalid chunk framing: {e}"
+            raise CasHttpError(msg) from e
         path = f"/v1/xorbs/{XORB_PREFIX}/{hash_to_hex(xorb_hash)}"
         resp = await self._request(
             "POST",
@@ -247,6 +246,16 @@ class CasHttpClient:
         finally:
             resp.release()
         return bool(payload.get("was_inserted", False))
+
+    async def upload_xorb(self, xorb: Xorb) -> bool:
+        """Upload a xorb; returns was_inserted."""
+        xorb_hash = xorb.get_xorb_hash()
+        body = xorb.serialize(compress=True)
+        ranges = Xorb.chunk_byte_ranges(body)
+        if len(ranges) != len(xorb.chunks):
+            msg = "serialized xorb chunk count does not match source chunks"
+            raise CasHttpError(msg)
+        return await self.upload_serialized_xorb(xorb_hash, body)
 
     async def upload_shard(self, shard: XetShard) -> int:
         """Upload a shard via v2 NDJSON, falling back to v1. Returns result."""
@@ -434,7 +443,54 @@ class CasHttpClient:
                 raise CasHttpError(msg, status=resp.status)
             return await resp.read()
 
-    async def download_file(self, file_hash: bytes) -> bytes:
+    async def _prefetch_needed_ranges(
+        self,
+        info: ReconstructionInfo,
+        *,
+        max_concurrency: int = 8,
+    ) -> dict[tuple[bytes, int, int, int, int], bytes]:
+        """Fetch all unique overlapping FetchRanges concurrently."""
+        needed: list[tuple[bytes, FetchRange]] = []
+        seen: set[tuple[bytes, int, int, int, int]] = set()
+        for xorb_hash, start, end, _unpacked in info.terms:
+            ranges = info.fetch.get(xorb_hash)
+            if not ranges:
+                msg = f"no fetch info for xorb {hash_to_hex(xorb_hash)}"
+                raise ReconstructionError(msg)
+            for fr in ranges:
+                if fr.chunk_end <= start or fr.chunk_start >= end:
+                    continue
+                key = (
+                    xorb_hash,
+                    fr.byte_start,
+                    fr.byte_end,
+                    fr.chunk_start,
+                    fr.chunk_end,
+                )
+                if key not in seen:
+                    seen.add(key)
+                    needed.append((xorb_hash, fr))
+
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        results: dict[tuple[bytes, int, int, int, int], bytes] = {}
+
+        async def _one(xh: bytes, fr: FetchRange) -> None:
+            key = (xh, fr.byte_start, fr.byte_end, fr.chunk_start, fr.chunk_end)
+            async with sem:
+                results[key] = await self._fetch_range(fr)
+
+        if len(needed) == 1:
+            await _one(*needed[0])
+        elif needed:
+            await asyncio.gather(*(_one(xh, fr) for xh, fr in needed))
+        return results
+
+    async def download_file(
+        self,
+        file_hash: bytes,
+        *,
+        max_concurrency: int = 8,
+    ) -> bytes:
         """Download and fully verify a file from the CAS."""
         info = await self.get_reconstruction(file_hash)
         if not info.terms:
@@ -442,19 +498,29 @@ class CasHttpClient:
                 return b""
             msg = "CAS returned no terms for non-empty file"
             raise ReconstructionError(msg)
+        fetched = await self._prefetch_needed_ranges(
+            info, max_concurrency=max_concurrency
+        )
+        parsed_cache: dict[tuple[bytes, int, int, int, int], Xorb] = {}
         out = bytearray()
         pairs: list[tuple[bytes, int]] = []
         for xorb_hash, start, end, unpacked in info.terms:
-            ranges = info.fetch.get(xorb_hash)
-            if not ranges:
-                msg = f"no fetch info for xorb {hash_to_hex(xorb_hash)}"
-                raise ReconstructionError(msg)
+            ranges = info.fetch[xorb_hash]
             term_data = bytearray()
             for fr in ranges:
                 if fr.chunk_end <= start or fr.chunk_start >= end:
                     continue
-                segment = await self._fetch_range(fr)
-                xorb = Xorb.deserialize(segment)
+                key = (
+                    xorb_hash,
+                    fr.byte_start,
+                    fr.byte_end,
+                    fr.chunk_start,
+                    fr.chunk_end,
+                )
+                xorb = parsed_cache.get(key)
+                if xorb is None:
+                    xorb = Xorb.deserialize(fetched[key])
+                    parsed_cache[key] = xorb
                 if (
                     xorb.get_xorb_hash() != xorb_hash
                     and len(ranges) == 1
@@ -480,3 +546,144 @@ class CasHttpClient:
             msg = "downloaded file hash mismatch"
             raise ReconstructionError(msg)
         return data
+
+    async def download_file_to_path(
+        self,
+        file_hash: bytes,
+        dest_path: Union[str, os.PathLike[str]],
+        *,
+        max_concurrency: int = 8,
+        progress_callback: Optional[Callable[[int, int], object]] = None,
+    ) -> tuple[int, str]:
+        """Stream a verified file from CAS to ``dest_path``.
+
+        Returns ``(bytes_written, sha256_hex)`` while keeping memory bounded
+        to a bounded window of xorb ranges rather than the whole file.
+        """
+        import hashlib
+        from pathlib import Path
+
+        target = Path(str(dest_path))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        info = await self.get_reconstruction(file_hash)
+        sha256 = hashlib.sha256()
+        if not info.terms:
+            if XetHasher.compute_file_hash([]) == file_hash:
+                target.write_bytes(b"")
+                return 0, sha256.hexdigest()
+            msg = "CAS returned no terms for non-empty file"
+            raise ReconstructionError(msg)
+
+        pairs: list[tuple[bytes, int]] = []
+        bytes_written = 0
+        skip_remaining = max(0, int(info.offset_into_first_range))
+        tmp_path = target.with_name(f"{target.name}.part")
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        try:
+            with open(tmp_path, "wb") as fh:
+                # Process terms in bounded batches so multi-GB files stay low-memory
+                batch_size = max(1, int(max_concurrency))
+                for batch_start in range(0, len(info.terms), batch_size):
+                    batch_terms = info.terms[batch_start : batch_start + batch_size]
+                    needed: list[tuple[bytes, FetchRange]] = []
+                    seen: set[tuple[bytes, int, int, int, int]] = set()
+                    for xorb_hash, start, end, _unpacked in batch_terms:
+                        ranges = info.fetch.get(xorb_hash)
+                        if not ranges:
+                            msg = f"no fetch info for xorb {hash_to_hex(xorb_hash)}"
+                            raise ReconstructionError(msg)
+                        for fr in ranges:
+                            if fr.chunk_end <= start or fr.chunk_start >= end:
+                                continue
+                            key = (
+                                xorb_hash,
+                                fr.byte_start,
+                                fr.byte_end,
+                                fr.chunk_start,
+                                fr.chunk_end,
+                            )
+                            if key not in seen:
+                                seen.add(key)
+                                needed.append((xorb_hash, fr))
+
+                    fetched: dict[tuple[bytes, int, int, int, int], bytes] = {}
+
+                    async def _fetch_one(
+                        xh: bytes,
+                        fr: FetchRange,
+                        _store: dict[tuple[bytes, int, int, int, int], bytes] = fetched,
+                    ) -> None:
+                        key = (
+                            xh,
+                            fr.byte_start,
+                            fr.byte_end,
+                            fr.chunk_start,
+                            fr.chunk_end,
+                        )
+                        async with sem:
+                            _store[key] = await self._fetch_range(fr)
+
+                    if needed:
+                        await asyncio.gather(*(_fetch_one(xh, fr) for xh, fr in needed))
+
+                    parsed_cache: dict[tuple[bytes, int, int, int, int], Xorb] = {}
+                    for xorb_hash, start, end, unpacked in batch_terms:
+                        ranges = info.fetch[xorb_hash]
+                        term_len = 0
+                        term_delta_written = 0
+                        for fr in ranges:
+                            if fr.chunk_end <= start or fr.chunk_start >= end:
+                                continue
+                            key = (
+                                xorb_hash,
+                                fr.byte_start,
+                                fr.byte_end,
+                                fr.chunk_start,
+                                fr.chunk_end,
+                            )
+                            xorb = parsed_cache.get(key)
+                            if xorb is None:
+                                xorb = Xorb.deserialize(fetched[key])
+                                parsed_cache[key] = xorb
+                            if (
+                                xorb.get_xorb_hash() != xorb_hash
+                                and len(ranges) == 1
+                                and fr.chunk_start == 0
+                                and fr.chunk_end >= end
+                            ):
+                                msg = "fetched xorb hash mismatch"
+                                raise ReconstructionError(msg)
+                            local_start = max(start, fr.chunk_start) - fr.chunk_start
+                            local_end = min(end, fr.chunk_end) - fr.chunk_start
+                            for i in range(local_start, local_end):
+                                h, d = xorb.chunks[i]
+                                pairs.append((h, len(d)))
+                                term_len += len(d)
+                                if skip_remaining > 0:
+                                    if skip_remaining >= len(d):
+                                        skip_remaining -= len(d)
+                                        continue
+                                    d_write = d[skip_remaining:]
+                                    skip_remaining = 0
+                                else:
+                                    d_write = d
+                                fh.write(d_write)
+                                sha256.update(d_write)
+                                bytes_written += len(d_write)
+                                term_delta_written += len(d_write)
+                        if term_len != unpacked:
+                            msg = f"term unpacked length mismatch: {term_len} != {unpacked}"
+                            raise ReconstructionError(msg)
+                        if callable(progress_callback) and term_delta_written > 0:
+                            progress_callback(bytes_written, term_delta_written)
+
+            if XetHasher.compute_file_hash(pairs) != file_hash:
+                msg = "downloaded file hash mismatch"
+                raise ReconstructionError(msg)
+            tmp_path.replace(target)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        return bytes_written, sha256.hexdigest()

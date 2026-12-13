@@ -24,19 +24,34 @@ from typing import Optional
 
 from aiohttp import web
 
-from ccbt.cas_server.auth import TokenAuth
+from ccbt.cas_server.auth import READ, WRITE, TokenAuth
 from ccbt.cas_server.routes import AUTH_KEY, SECRET_KEY, STORE_KEY, register_routes
 from ccbt.cas_server.store import CasStore
 from ccbt.hub.lfs import LFS_CONTENT_TYPE, build_batch_response, verify_object_request
-from ccbt.hub.repos import RepoFile, RepoStore, repo_type_path
+from ccbt.hub.repos import (
+    RepoFile,
+    RepoStore,
+    repo_type_path,
+    validate_oid,
+    validate_repo_path,
+)
 from ccbt.storage.xet_hashing import hex_to_hash
 from ccbt.storage.xet_reconstruction import reconstruct_verified
 
 REPOS_KEY = web.AppKey("hub_repos", RepoStore)
+_LFS_THRESHOLD_BYTES = 1_048_576  # >= 1 MiB defaults to LFS instead of inline base64
 
 
 def _err(message: str, status: int) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def _require_auth(request: web.Request, scope: str) -> Optional[web.Response]:
+    """Enforce TokenAuth on Hub/LFS routes when tokens are configured."""
+    auth: Optional[TokenAuth] = request.config_dict.get(AUTH_KEY)  # type: ignore[assignment]
+    if auth is None or auth.check(request.headers.get("Authorization"), scope):
+        return None
+    return _err("unauthorized", 401)
 
 
 def _repos(request: web.Request) -> RepoStore:
@@ -61,6 +76,8 @@ def _payload_repo_id(payload: dict) -> Optional[str]:
 
 async def delete_repo(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     try:
         payload = await request.json()
     except Exception:
@@ -75,6 +92,8 @@ async def delete_repo(request: web.Request) -> web.Response:
 
 async def create_repo(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     try:
         payload = await request.json()
     except Exception:
@@ -103,6 +122,8 @@ async def create_repo(request: web.Request) -> web.Response:
 
 async def repo_info(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, READ)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
     if not store.repo_exists(repo_id):
@@ -113,7 +134,7 @@ async def repo_info(request: web.Request) -> web.Response:
             "id": repo_id,
             "sha": "main",
             "siblings": [{"rfilename": f.path} for f in files],
-            "private": False,
+            "private": store.is_private(repo_id),
         }
     )
 
@@ -121,11 +142,12 @@ async def repo_info(request: web.Request) -> web.Response:
 async def preupload(request: web.Request) -> web.Response:
     """huggingface_hub upload-mode probe (POST .../preupload/{revision}).
 
-    Every file is answered "regular": content then arrives inline in the
-    commit NDJSON, which `commit` already handles. The Xet/LFS transfer
-    paths are exercised separately (hf_xet against the CAS, git-lfs with
-    the git-xet agent), so they are not negotiated here.
+    Small files (< 1 MiB) use ``regular`` inline commits; files >= 1 MiB
+    use ``lfs`` so large weights/archives stream via Git-LFS / Xet rather
+    than base64-encoding hundreds of megabytes in a single NDJSON string.
     """
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
     if not store.repo_exists(repo_id):
@@ -137,20 +159,26 @@ async def preupload(request: web.Request) -> web.Response:
     files = payload.get("files") if isinstance(payload, dict) else None
     if not isinstance(files, list):
         return _err("files must be a list", 400)
-    out = [
-        {
-            "path": str(f.get("path", "")),
-            "uploadMode": "regular",
-            "shouldIgnore": False,
-        }
-        for f in files
-        if isinstance(f, dict)
-    ]
+    out = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        size_val = int(f.get("size", 0) or 0)
+        mode = "lfs" if size_val >= _LFS_THRESHOLD_BYTES else "regular"
+        out.append(
+            {
+                "path": str(f.get("path", "")),
+                "uploadMode": mode,
+                "shouldIgnore": False,
+            }
+        )
     return web.json_response({"files": out})
 
 
 async def repo_tree(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, READ)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
     if not store.repo_exists(repo_id):
@@ -171,9 +199,14 @@ async def repo_tree(request: web.Request) -> web.Response:
 
 async def upload_file_simple(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
-    path = request.match_info["path"]
+    try:
+        path = validate_repo_path(request.match_info["path"])
+    except ValueError as e:
+        return _err(str(e), 400)
     data = await request.read()
     oid = hashlib.sha256(data).hexdigest()
     store.put_object_bytes(oid, data)
@@ -183,6 +216,8 @@ async def upload_file_simple(request: web.Request) -> web.Response:
 
 async def commit(request: web.Request) -> web.Response:
     """Minimal commit endpoint: NDJSON header + file/lfsFile/deletedFile ops."""
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
     store.ensure_repo(repo_id)
@@ -202,29 +237,37 @@ async def commit(request: web.Request) -> web.Response:
             continue
         if key == "file":
             try:
+                file_path = validate_repo_path(str(value.get("path", "")))
                 content = base64.b64decode(value.get("content", ""), validate=True)
-            except (binascii.Error, ValueError):
-                return _err("invalid base64 file content", 400)
+            except (binascii.Error, ValueError) as e:
+                return _err(f"invalid file commit payload: {e}", 400)
             oid = hashlib.sha256(content).hexdigest()
             store.put_object_bytes(oid, content)
             store.put_file(
-                repo_id, RepoFile(path=value["path"], oid=oid, size=len(content))
+                repo_id, RepoFile(path=file_path, oid=oid, size=len(content))
             )
             changed += 1
         elif key == "lfsFile":
-            oid = str(value.get("oid", ""))
+            try:
+                file_path = validate_repo_path(str(value.get("path", "")))
+                oid = validate_oid(str(value.get("oid", "")))
+            except ValueError as e:
+                return _err(str(e), 400)
             info = store.get_object_info(oid)
             if info is None:
                 return _err(f"LFS object {oid} not uploaded", 400)
             store.put_file(
                 repo_id,
-                RepoFile(
-                    path=value["path"], oid=oid, size=info[0], xet_file_hash=info[1]
-                ),
+                RepoFile(path=file_path, oid=oid, size=info[0], xet_file_hash=info[1]),
             )
             changed += 1
         elif key == "deletedFile":
-            continue  # deletions tracked in WS8-style tombstones; accept + ignore here
+            try:
+                del_path = validate_repo_path(str(value.get("path", "")))
+            except ValueError as e:
+                return _err(str(e), 400)
+            if store.delete_file(repo_id, del_path):
+                changed += 1
         else:
             return _err(f"unsupported commit operation: {key}", 400)
     # huggingface_hub requires commitUrl + commitOid in the response.
@@ -241,9 +284,14 @@ async def commit(request: web.Request) -> web.Response:
 
 async def resolve_file(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, READ)) is not None:
+        return r
     store = _repos(request)
     repo_id = _repo_id(request)
-    path = request.match_info["path"]
+    try:
+        path = validate_repo_path(request.match_info["path"])
+    except ValueError as e:
+        return _err(str(e), 400)
     entry = store.get_file(repo_id, path)
     if entry is None:
         return _err("file not found", 404)
@@ -286,6 +334,9 @@ async def lfs_batch(request: web.Request) -> web.Response:
         payload = await request.json()
     except Exception:
         return web.json_response({"message": "expected JSON"}, status=400)
+    op_scope = WRITE if payload.get("operation") == "upload" else READ
+    if (r := _require_auth(request, op_scope)) is not None:
+        return r
     store = _repos(request)
     store.ensure_repo(repo_id)
     status, out = build_batch_response(
@@ -296,7 +347,12 @@ async def lfs_batch(request: web.Request) -> web.Response:
 
 async def lfs_put_object(request: web.Request) -> web.Response:
     """Public function."""
-    oid = request.match_info["oid"]
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
+    try:
+        oid = validate_oid(request.match_info["oid"])
+    except ValueError as e:
+        return _err(str(e), 400)
     data = await request.read()
     try:
         _repos(request).put_object_bytes(oid, data)
@@ -307,7 +363,12 @@ async def lfs_put_object(request: web.Request) -> web.Response:
 
 async def lfs_get_object(request: web.Request) -> web.Response:
     """Public function."""
-    oid = request.match_info["oid"]
+    if (r := _require_auth(request, READ)) is not None:
+        return r
+    try:
+        oid = validate_oid(request.match_info["oid"])
+    except ValueError as e:
+        return _err(str(e), 400)
     store = _repos(request)
     data = store.get_object_bytes(oid)
     if data is None:
@@ -321,7 +382,12 @@ async def lfs_get_object(request: web.Request) -> web.Response:
 
 async def lfs_verify_object(request: web.Request) -> web.Response:
     """Public function."""
-    oid = request.match_info["oid"]
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
+    try:
+        oid = validate_oid(request.match_info["oid"])
+    except ValueError as e:
+        return _err(str(e), 400)
     try:
         payload = await request.json()
     except Exception:
@@ -337,8 +403,13 @@ async def lfs_verify_object(request: web.Request) -> web.Response:
 # --------------------------------------------------------- xet transfer
 async def xet_transfer_download_info(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, READ)) is not None:
+        return r
     repo_id = request.match_info["repo_id"]
-    oid = request.match_info["oid"]
+    try:
+        oid = validate_oid(request.match_info["oid"])
+    except ValueError as e:
+        return _err(str(e), 400)
     store = _repos(request)
     info = store.get_object_info(oid)
     entry = store.find_file_by_oid(repo_id, oid)
@@ -351,8 +422,13 @@ async def xet_transfer_download_info(request: web.Request) -> web.Response:
 
 async def xet_transfer_upload_register(request: web.Request) -> web.Response:
     """Public function."""
+    if (r := _require_auth(request, WRITE)) is not None:
+        return r
     repo_id = request.match_info["repo_id"]
-    oid = request.match_info["oid"]
+    try:
+        oid = validate_oid(request.match_info["oid"])
+    except ValueError as e:
+        return _err(str(e), 400)
     try:
         payload = await request.json()
     except Exception:
@@ -373,9 +449,13 @@ async def xet_transfer_upload_register(request: web.Request) -> web.Response:
     store.register_object(oid, size, xet_file_hash=str(xet_hash))
     path = payload.get("path")
     if path:
+        try:
+            safe_path = validate_repo_path(str(path))
+        except ValueError as e:
+            return _err(str(e), 400)
         store.put_file(
             repo_id,
-            RepoFile(path=str(path), oid=oid, size=size, xet_file_hash=str(xet_hash)),
+            RepoFile(path=safe_path, oid=oid, size=size, xet_file_hash=str(xet_hash)),
         )
     return web.json_response({"oid": oid, "xet_file_hash": xet_hash, "size": size})
 

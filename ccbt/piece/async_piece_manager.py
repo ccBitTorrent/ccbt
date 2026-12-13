@@ -559,8 +559,11 @@ class AsyncPieceManager:
         self._duplicate_budget = DuplicateBudget(
             max_fraction=float(
                 getattr(self.config.strategy, "duplicate_budget_fraction", 0.10) or 0.10
-            )
+            ),
+            window_s=30.0,
+            min_denominator_bytes=163840,  # Allow >=1 cold-start 16 KiB straggler duplicate
         )
+        self._in_flight_duplicate_bytes = 0
         self._piece_selection_metrics.setdefault("duplicate_requests", 0)
         self._piece_selection_metrics.setdefault("duplicate_bytes", 0)
         self._piece_selection_metrics.setdefault("cancels_sent", 0)
@@ -3211,8 +3214,13 @@ class AsyncPieceManager:
                         or tx_counts["remote_choked"] > 0
                     ):
                         confidence_band = "medium"
+                    warn_key = (
+                        "piece_no_available_peers:swarm_unrequestable"
+                        if tx_counts["request_ready"] == 0
+                        else f"piece_no_available_peers:{piece_index}"
+                    )
                     self._warn_piece_manager(
-                        f"piece_no_available_peers:{piece_index}",
+                        warn_key,
                         "No available peers for piece %d: active_peers=%d, peers_with_bitfield=%d, "
                         "remote_unchoked=%d, request_ready=%d, pipeline_blocked=%d, remote_choked=%d, "
                         "choked_with_piece=%d, confidence_band=%s (peer_manager=%s)",
@@ -4376,9 +4384,20 @@ class AsyncPieceManager:
                 1.0 - pipeline_utilization
             )
 
+            # Timeout-ratio penalty: peers whose requests keep timing out
+            # are demoted so requeued blocks migrate to other peers first
+            # (previously a timed-out block's first requeue went back to
+            # the same slow peer because rate alone looked acceptable).
+            stats = getattr(peer, "stats", None)
+            delivered = float(getattr(stats, "blocks_delivered", 0) or 0)
+            failed = float(getattr(stats, "blocks_failed", 0) or 0)
+            total_reqs = delivered + failed
+            timeout_ratio = (failed / total_reqs) if total_reqs >= 4 else 0.0
+            timeout_penalty = min(0.5, timeout_ratio)  # up to -0.5 score
+
             # Combined score: 70% download rate, 30% pipeline availability
             # This ensures we prefer fast peers but also consider capacity
-            return (rate_score * 0.7) + (pipeline_score * 0.3)
+            return (rate_score * 0.7) + (pipeline_score * 0.3) - timeout_penalty
 
         # Sort by combined score (descending - best peers first)
         if not applied_sparse_priority:
@@ -5428,7 +5447,12 @@ class AsyncPieceManager:
                 blocks_remaining_in_piece=blocks_remaining,
                 existing_copies=len(block.requested_from),
                 max_copies=max_copies,
-                budget_allows=self._duplicate_budget.allows(block.length),
+                budget_allows=self._duplicate_budget.allows(
+                    block.length,
+                    in_flight_duplicate_bytes=getattr(
+                        self, "_in_flight_duplicate_bytes", 0
+                    ),
+                ),
                 enabled=True,
             ):
                 continue
@@ -5460,7 +5484,12 @@ class AsyncPieceManager:
                     peer_key, []
                 ).append((block.begin, block.length, time.time()))
                 block.requested_from.add(peer_key)
-                self._duplicate_budget.record_duplicate(block.length)
+                # Actual wasted bytes are recorded on arrival (when block.received
+                # is already True); track in-flight speculative bytes transiently
+                # so cancelled requests do not permanently drain the budget.
+                self._in_flight_duplicate_bytes = (
+                    int(getattr(self, "_in_flight_duplicate_bytes", 0)) + block.length
+                )
                 self._piece_selection_metrics["duplicate_requests"] = (
                     int(self._piece_selection_metrics.get("duplicate_requests", 0)) + 1
                 )
@@ -5529,6 +5558,10 @@ class AsyncPieceManager:
             for block in piece.blocks:
                 if block.begin == begin and block.received:
                     # Redundant copy arriving after the winner: wasted bytes.
+                    self._in_flight_duplicate_bytes = max(
+                        0,
+                        int(getattr(self, "_in_flight_duplicate_bytes", 0)) - len(data),
+                    )
                     self._duplicate_budget.record_duplicate(len(data))
                     self._piece_selection_metrics["duplicate_bytes"] = int(
                         self._piece_selection_metrics.get("duplicate_bytes", 0)
@@ -5560,6 +5593,14 @@ class AsyncPieceManager:
                 return
 
             self._piece_selection_metrics["successful_piece_requests"] += 1
+            for _blk in piece.blocks:
+                if _blk.begin == begin and len(_blk.requested_from) > 1:
+                    self._in_flight_duplicate_bytes = max(
+                        0,
+                        int(getattr(self, "_in_flight_duplicate_bytes", 0))
+                        - len(data) * (len(_blk.requested_from) - 1),
+                    )
+                    break
             self._duplicate_budget.record_useful(len(data))
             # Latency of the winning request feeds adaptive timeouts / p90.
             _now_blk = time.time()
@@ -8256,12 +8297,15 @@ class AsyncPieceManager:
             )
             active_peer_count = len(active_peers) if active_peers else 0
 
-        # Note: Much more aggressive timeout when few peers (faster recovery)
-        # When only 2-3 peers, pieces get stuck easily - use very short timeout
+        # Small-swarm floor: with <=2 peers the old 15s base collapsed to
+        # ~3.75s effective after adaptive scaling, resetting pieces at
+        # 2/32 blocks and churning request cooldowns (measured stall).
+        # 30s base (~7.5s effective) still recovers stuck pieces without
+        # discarding nearly-complete ones.
         if active_peer_count <= 2:
-            base_timeout = 15.0  # 15s when very few peers (was 20s)
+            base_timeout = 30.0
         elif active_peer_count <= 5:
-            base_timeout = 25.0  # 25s when few peers (was 30s)
+            base_timeout = 40.0
         else:
             base_timeout = 60.0  # 60s when many peers
 
@@ -8463,6 +8507,40 @@ class AsyncPieceManager:
                 await self._sync_active_peer_availability_from_connections(
                     pre_select_peers
                 )
+                # Gate piece selection when every connected active peer is
+                # explicitly remote-choked with zero BEP 6 allowed-fast pieces.
+                # Prevents transitioning MISSING pieces into REQUESTED with
+                # request_count=0 and hammering can_request() thousands of times.
+                all_explicitly_choked = (
+                    pre_select_tx["remote_choked"] > 0
+                    and pre_select_tx["request_ready"] == 0
+                    and pre_select_tx["pipeline_blocked"] == 0
+                    and pre_select_tx["remote_unchoked"] == 0
+                    and all(
+                        getattr(p, "peer_choking", None) is True
+                        and not bool(
+                            isinstance(
+                                getattr(
+                                    getattr(p, "peer_state", None),
+                                    "bep6_allowed_fast_pieces",
+                                    None,
+                                ),
+                                (set, frozenset),
+                            )
+                            and getattr(p.peer_state, "bep6_allowed_fast_pieces", None)
+                        )
+                        for p in pre_select_peers
+                        if callable(getattr(p, "is_active", None)) and p.is_active()
+                    )
+                )
+                if all_explicitly_choked:
+                    deficit_fn = getattr(
+                        self._peer_manager, "notify_requestable_peer_deficit", None
+                    )
+                    if callable(deficit_fn):
+                        with contextlib.suppress(Exception):
+                            deficit_fn()
+                    return
 
         if (
             self.config.strategy.piece_selection == PieceSelectionStrategy.RAREST_FIRST

@@ -69,41 +69,74 @@ def _http_json(method: str, url: str, payload: Optional[dict] = None) -> dict:
     return json.loads(body) if body else {}
 
 
-async def _upload_to_cas(cas: CasHttpClient, path: Path) -> tuple[str, int]:
-    """Chunk a file, upload xorbs + shard; return (file_hash_hex, size)."""
+async def _upload_to_cas(
+    cas: CasHttpClient,
+    path: Path,
+    *,
+    oid: Optional[str] = None,
+    emit_progress: bool = False,
+) -> tuple[str, int]:
+    """Chunk a file, upload xorbs + shard; return (file_hash_hex, size).
+
+    ``FileTerm.chunk_index_start`` and ``chunk_index_end`` are xorb-local
+    indices ``[0, len(xorb_pairs))``, while ``term_global_ranges`` tracks
+    file-global chunk slices for ``XetHasher.compute_range_hash`` so multi-xorb
+    files (>64 MiB or >8192 chunks) reconstruct cleanly.
+    """
     chunker = GearhashChunker()
     shard = XetShard()
     terms: list[FileTerm] = []
+    term_global_ranges: list[tuple[int, int]] = []
     pairs: list[tuple[bytes, int]] = []
     xorb = Xorb()
     xorb_pairs: list[tuple[bytes, int]] = []
+    uploaded_bytes_so_far = 0
 
     async def flush_xorb() -> None:
-        nonlocal xorb, xorb_pairs
+        nonlocal xorb, xorb_pairs, uploaded_bytes_so_far
         if not xorb.chunks:
             return
-        start = len(pairs) - len(xorb_pairs)
-        await cas.upload_xorb(xorb)
-        raw_len = len(xorb.serialize())
+        global_start = len(pairs) - len(xorb_pairs)
+        xorb_hash = xorb.get_xorb_hash()
+        serialized = xorb.serialize(compress=True)
+        byte_ranges = Xorb.chunk_byte_ranges(serialized)
+        await cas.upload_serialized_xorb(xorb_hash, serialized)
+        unpacked_len = sum(s for _h, s in xorb_pairs)
         shard.add_xorb_info(
             XorbInfo(
-                xorb_hash=xorb.get_xorb_hash(),
+                xorb_hash=xorb_hash,
                 chunks=[
-                    XorbChunkEntry(chunk_hash=h, byte_range_start=0, unpacked_size=s)
-                    for h, s in xorb_pairs
+                    XorbChunkEntry(
+                        chunk_hash=h,
+                        byte_range_start=byte_ranges[idx][0],
+                        unpacked_size=s,
+                    )
+                    for idx, (h, s) in enumerate(xorb_pairs)
                 ],
-                num_bytes_on_disk=raw_len,
+                num_bytes_in_cas=unpacked_len,
+                num_bytes_on_disk=len(serialized),
             )
         )
         terms.append(
             FileTerm(
-                xorb_hash=xorb.get_xorb_hash(),
+                xorb_hash=xorb_hash,
                 cas_flags=0,
-                unpacked_length=sum(s for _h, s in xorb_pairs),
-                chunk_index_start=start,
-                chunk_index_end=start + len(xorb_pairs),
+                unpacked_length=unpacked_len,
+                chunk_index_start=0,
+                chunk_index_end=len(xorb_pairs),
             )
         )
+        term_global_ranges.append((global_start, global_start + len(xorb_pairs)))
+        uploaded_bytes_so_far += unpacked_len
+        if emit_progress and oid:
+            _emit(
+                {
+                    "event": "progress",
+                    "oid": oid,
+                    "bytesSoFar": uploaded_bytes_so_far,
+                    "bytesSinceLast": unpacked_len,
+                }
+            )
         xorb = Xorb()
         xorb_pairs = []
 
@@ -123,12 +156,10 @@ async def _upload_to_cas(cas: CasHttpClient, path: Path) -> tuple[str, int]:
     await flush_xorb()
 
     file_hash = XetHasher.compute_file_hash(pairs)
-    # Verification hashes per term
+    # Verification hashes per term (over file-global slice of chunk hashes)
     verification = []
-    for term in terms:
-        hashes = [
-            pairs[i][0] for i in range(term.chunk_index_start, term.chunk_index_end)
-        ]
+    for global_start, global_end in term_global_ranges:
+        hashes = [pairs[i][0] for i in range(global_start, global_end)]
         verification.append(XetHasher.compute_range_hash(hashes))
     shard.add_file_info(
         FileInfo(file_hash=file_hash, terms=terms, verification=verification)
@@ -137,7 +168,13 @@ async def _upload_to_cas(cas: CasHttpClient, path: Path) -> tuple[str, int]:
     return hash_to_hex(file_hash), total
 
 
-async def _do_upload(oid: str, path: str, action: Optional[dict]) -> dict:
+async def _do_upload(
+    oid: str,
+    path: str,
+    action: Optional[dict],
+    *,
+    emit_progress: bool = False,
+) -> dict:
     cas_endpoint = _env("GIT_XET_CAS_ENDPOINT")
     href = (action or {}).get("href")
     if not cas_endpoint:
@@ -156,10 +193,21 @@ async def _do_upload(oid: str, path: str, action: Optional[dict]) -> dict:
             req.add_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req):  # nosec B310 — scheme validated above
             pass
+        if emit_progress and oid:
+            _emit(
+                {
+                    "event": "progress",
+                    "oid": oid,
+                    "bytesSoFar": len(data),
+                    "bytesSinceLast": len(data),
+                }
+            )
         return {"event": "complete", "oid": oid, "path": path}
 
     async with CasHttpClient(cas_endpoint, token_provider=_env("GIT_XET_TOKEN")) as cas:
-        file_hash_hex, size = await _upload_to_cas(cas, Path(path))
+        file_hash_hex, size = await _upload_to_cas(
+            cas, Path(path), oid=oid, emit_progress=emit_progress
+        )
     register_url = href
     if not register_url:
         hub = _env("GIT_XET_HUB_ENDPOINT")
@@ -182,7 +230,13 @@ async def _do_upload(oid: str, path: str, action: Optional[dict]) -> dict:
     return {"event": "complete", "oid": oid, "path": path}
 
 
-async def _do_download(oid: str, path: str, action: Optional[dict]) -> dict:
+async def _do_download(
+    oid: str,
+    path: str,
+    action: Optional[dict],
+    *,
+    emit_progress: bool = False,
+) -> dict:
     cas_endpoint = _env("GIT_XET_CAS_ENDPOINT")
     href = (action or {}).get("href")
     if not cas_endpoint or not href:
@@ -199,6 +253,11 @@ async def _do_download(oid: str, path: str, action: Optional[dict]) -> dict:
                 req.add_header("Authorization", f"Bearer {token}")
             with urllib.request.urlopen(req) as resp:  # nosec B310 — scheme validated
                 data = resp.read()
+            if not path:
+                fd, tmp_name = tempfile.mkstemp(prefix="git-xet-", suffix=".bin")
+                os.close(fd)
+                path = tmp_name
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_bytes(data)
             if hashlib.sha256(data).hexdigest() != oid:
                 return {
@@ -206,6 +265,15 @@ async def _do_download(oid: str, path: str, action: Optional[dict]) -> dict:
                     "oid": oid,
                     "error": {"code": 2, "message": "sha256 mismatch"},
                 }
+            if emit_progress and oid:
+                _emit(
+                    {
+                        "event": "progress",
+                        "oid": oid,
+                        "bytesSoFar": len(data),
+                        "bytesSinceLast": len(data),
+                    }
+                )
             return {"event": "complete", "oid": oid, "path": path}
         return {
             "event": "complete",
@@ -215,22 +283,40 @@ async def _do_download(oid: str, path: str, action: Optional[dict]) -> dict:
 
     info = _http_json("GET", href)
     file_hash = hex_to_hash(str(info["xet_file_hash"]))
+    # Download events carry no path: the agent picks the output file
+    # and reports it in the complete event.
+    created_temp = False
+    if not path:
+        fd, tmp_name = tempfile.mkstemp(prefix="git-xet-", suffix=".bin")
+        os.close(fd)
+        path = tmp_name
+        created_temp = True
+
+    def _on_progress(bytes_so_far: int, bytes_since_last: int) -> None:
+        if emit_progress and oid:
+            _emit(
+                {
+                    "event": "progress",
+                    "oid": oid,
+                    "bytesSoFar": bytes_so_far,
+                    "bytesSinceLast": bytes_since_last,
+                }
+            )
+
     async with CasHttpClient(cas_endpoint, token_provider=_env("GIT_XET_TOKEN")) as cas:
-        data = await cas.download_file(file_hash)
-    if hashlib.sha256(data).hexdigest() != oid:
+        _written, actual_oid = await cas.download_file_to_path(
+            file_hash,
+            path,
+            progress_callback=_on_progress if emit_progress else None,
+        )
+    if actual_oid != oid:
+        if created_temp:
+            Path(path).unlink(missing_ok=True)
         return {
             "event": "complete",
             "oid": oid,
             "error": {"code": 2, "message": "sha256 mismatch after CAS download"},
         }
-    # Download events carry no path: the agent picks the output file
-    # and reports it in the complete event.
-    if not path:
-        fd, tmp_name = tempfile.mkstemp(prefix="git-xet-", suffix=".bin")
-        os.close(fd)
-        path = tmp_name
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_bytes(data)
     return {"event": "complete", "oid": oid, "path": path}
 
 
@@ -267,7 +353,12 @@ def main() -> None:
             oid = str(msg.get("oid", ""))
             try:
                 result = asyncio.run(
-                    _do_upload(oid, str(msg.get("path", "")), msg.get("action"))
+                    _do_upload(
+                        oid,
+                        str(msg.get("path", "")),
+                        msg.get("action"),
+                        emit_progress=True,
+                    )
                 )
             except Exception as e:  # surface as LFS error, never crash agent
                 result = {
@@ -280,7 +371,12 @@ def main() -> None:
             oid = str(msg.get("oid", ""))
             try:
                 result = asyncio.run(
-                    _do_download(oid, str(msg.get("path", "")), msg.get("action"))
+                    _do_download(
+                        oid,
+                        str(msg.get("path", "")),
+                        msg.get("action"),
+                        emit_progress=True,
+                    )
                 )
             except Exception as e:
                 result = {

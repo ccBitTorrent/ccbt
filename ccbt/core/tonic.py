@@ -18,6 +18,7 @@ from ccbt.utils.exceptions import TorrentError
 
 if TYPE_CHECKING:
     from ccbt.models import XetTorrentMetadata
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 
 class TonicError(TorrentError):
@@ -115,6 +116,7 @@ class TonicFile:
         announce: Optional[str] = None,
         announce_list: Optional[list[list[str]]] = None,
         comment: Optional[str] = None,
+        magic_profile: Optional[XetMagicProfile] = None,
     ) -> bytes:
         """Create a bencoded .tonic file.
 
@@ -128,18 +130,24 @@ class TonicFile:
             announce: Primary tracker announce URL
             announce_list: List of tracker tiers
             comment: Optional comment
+            magic_profile: Optional XET magic profile (HF default or custom secret)
 
         Returns:
             Bencoded .tonic file data as bytes
 
         """
+        suite_str = (
+            magic_profile.suite_id if magic_profile is not None else self.SUITE_V2
+        )
         # Build info dictionary (v2: format_version + suite required)
         info: dict[bytes, Any] = {
             b"name": folder_name.encode("utf-8"),
             b"tonic version": self.TONIC_VERSION,
             b"format_version": 2,
-            b"suite": self.SUITE_V2.encode("utf-8"),
+            b"suite": suite_str.encode("utf-8"),
         }
+        if magic_profile is not None and not magic_profile.is_hf_compatible:
+            info[b"magic_profile_id"] = magic_profile.profile_id.encode("utf-8")
 
         # Add folder structure and total size from xet_metadata
         total_size = sum(fm.total_size for fm in xet_metadata.file_metadata)
@@ -494,16 +502,24 @@ class TonicFile:
             else (str(suite_raw) if suite_raw else self.SUITE_LEGACY)
         )
         format_version = info.get(b"format_version", info.get(b"tonic version", 1))
+        magic_pid_raw = info.get(b"magic_profile_id", b"")
+        magic_pid = (
+            magic_pid_raw.decode("utf-8")
+            if isinstance(magic_pid_raw, bytes) and magic_pid_raw
+            else (str(magic_pid_raw) if magic_pid_raw else "hf")
+        )
         result["info"] = {
             "name": info[b"name"].decode("utf-8"),
             "tonic_version": info.get(b"tonic version", self.TONIC_VERSION),
             "format_version": int(format_version) if format_version is not None else 1,
             "suite": suite or self.SUITE_LEGACY,
+            "magic_profile_id": magic_pid,
             "total_length": info.get(b"total length", 0),
             "file_tree": self._decode_file_tree(info.get(b"file tree", {})),
         }
         result["format_version"] = result["info"]["format_version"]
         result["suite"] = result["info"]["suite"]
+        result["magic_profile_id"] = magic_pid
 
         # Extract xet metadata
         xet_meta = data[b"xet metadata"]

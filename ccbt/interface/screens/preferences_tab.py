@@ -90,6 +90,7 @@ class PreferencesTabContent(Container):  # type: ignore[misc]
         "sub-tab-bandwidth": "bandwidth-config-wrapper",
         "sub-tab-storage": "storage-config-wrapper",
         "sub-tab-security": "security-config-wrapper",
+        "sub-tab-messenger-relay": "p2p-settings-panel",
         "sub-tab-advanced": "advanced-config-wrapper",
     }
 
@@ -99,6 +100,7 @@ class PreferencesTabContent(Container):  # type: ignore[misc]
         "sub-tab-bandwidth": "bandwidth-config-placeholder",
         "sub-tab-storage": "storage-config-placeholder",
         "sub-tab-security": "security-config-placeholder",
+        "sub-tab-messenger-relay": "messenger-relay-config-placeholder",
         "sub-tab-advanced": "advanced-config-placeholder",
     }
 
@@ -111,6 +113,7 @@ class PreferencesTabContent(Container):  # type: ignore[misc]
             Tab(_("Bandwidth"), id="sub-tab-bandwidth"),
             Tab(_("Storage"), id="sub-tab-storage"),
             Tab(_("Security"), id="sub-tab-security"),
+            Tab(_("Messenger & Relay"), id="sub-tab-messenger-relay"),
             Tab(_("Advanced"), id="sub-tab-advanced"),
             id="preferences-sub-tabs",
         )
@@ -273,6 +276,29 @@ class PreferencesTabContent(Container):  # type: ignore[misc]
                     self._content_area,
                     "security-config-placeholder",
                     _("Security configuration - Data provider/Executor not available"),
+                    Static,
+                )
+            self._active_sub_tab_id = sub_tab_id
+        elif sub_tab_id == "sub-tab-messenger-relay":
+            effective_exec = command_executor or self._command_executor
+            if effective_exec:
+                from ccbt.interface.widgets.p2p_settings_panel import (
+                    P2PAndProtocolSettingsWidget,
+                )
+
+                panel = P2PAndProtocolSettingsWidget(
+                    data_provider,
+                    effective_exec,
+                    id="p2p-settings-panel",
+                )
+                self._content_area.mount(panel)  # type: ignore[attr-defined]
+            else:
+                mount_or_update_static(
+                    self._content_area,
+                    "messenger-relay-config-placeholder",
+                    _(
+                        "Messenger & Relay settings - Command executor not available"
+                    ),
                     Static,
                 )
             self._active_sub_tab_id = sub_tab_id

@@ -17,6 +17,7 @@ compatibility_tests/
 lint_outputs/
 locales
 # Pre-commit, pre-push, and benchmark outputs (CI force-adds when committing reports)
+dev/perf-*.json
 .pre-commit-cache/
 .pre-commit-home/
 .pre-commit-config.yaml.bak

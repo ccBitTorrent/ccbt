@@ -383,7 +383,9 @@ class AnnounceController:
         if isinstance(announce, str) and announce.strip():
             urls.append(announce.strip())
 
-        # Deduplicate, basic validation
+        # Deduplicate, basic validation (canonicalizes UDP /announce duplicates)
+        from ccbt.utils.tracker_utils import canonical_tracker_endpoint_key
+
         seen: set[str] = set()
         unique: list[str] = []
         for u in urls:
@@ -392,18 +394,22 @@ class AnnounceController:
             v = u.strip()
             if not v or not v.startswith(("http://", "https://", "udp://")):
                 continue
-            if v not in seen:
-                seen.add(v)
+            key = canonical_tracker_endpoint_key(v)
+            if key not in seen:
+                seen.add(key)
                 unique.append(v)
 
         from ccbt.core.magnet import (
             get_configured_default_trackers,
             merge_tracker_url_lists,
         )
+        from ccbt.utils.tracker_utils import deduplicate_tracker_urls
 
         has_http = any(u.startswith(("http://", "https://")) for u in unique)
         if not has_http or len(unique) < 3:
-            unique = merge_tracker_url_lists(unique, get_configured_default_trackers())
+            unique = deduplicate_tracker_urls(
+                merge_tracker_url_lists(unique, get_configured_default_trackers())
+            )
 
         # Get healthy trackers from health manager (prioritize these)
         healthy_trackers: list[str] = []
@@ -411,7 +417,9 @@ class AnnounceController:
             get_healthy_trackers = getattr(self._tracker, "get_healthy_trackers", None)
             if get_healthy_trackers is not None:
                 # Get healthy trackers, excluding ones we already have from torrent
-                healthy_trackers = get_healthy_trackers(set(unique))
+                raw_healthy = get_healthy_trackers(set(unique))
+                if isinstance(raw_healthy, list):
+                    healthy_trackers = [u for u in raw_healthy if isinstance(u, str)]
         except Exception as e:
             if self._logger:
                 self._logger.debug("Failed to get healthy trackers: %s", e)
@@ -465,12 +473,13 @@ class AnnounceController:
                     "HTTP tracker fallback evaluation failed", exc_info=True
                 )
 
-        # Final deduplication
+        # Final canonical deduplication
         final_seen: set[str] = set()
         final_trackers: list[str] = []
         for u in combined_trackers:
-            if u not in final_seen:
-                final_seen.add(u)
+            key = canonical_tracker_endpoint_key(u)
+            if key and key not in final_seen:
+                final_seen.add(key)
                 final_trackers.append(u)
 
         max_urls = 0

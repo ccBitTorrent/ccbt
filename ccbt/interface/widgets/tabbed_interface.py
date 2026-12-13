@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 from ccbt.i18n import _
@@ -65,14 +66,14 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         height: 1fr;
         layout: horizontal;
         overflow: hidden;
-        min-width: 100;
+        min-width: 40;
         display: block;
     }
     
     /* Left pane: Workflow (File Browser + Controls) - Note: Swapped to 2fr */
     #workflow-pane {
         width: 2fr;
-        min-width: 80;
+        min-width: 30;
         layout: vertical;
         border: solid $primary;
         overflow: hidden;
@@ -96,7 +97,7 @@ class MainTabsContainer(Container):  # type: ignore[misc]
     /* Right pane: Torrent Insight (Torrents + Per-Torrent) - Note: Swapped to 1fr */
     #torrent-insight-pane {
         width: 1fr;
-        min-width: 60;
+        min-width: 30;
         layout: vertical;
         border: solid $primary;
         overflow: hidden;
@@ -159,13 +160,20 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             self._command_executor = command_executor
         else:
             from ccbt.interface.commands.executor import CommandExecutor
+
             self._command_executor = CommandExecutor(session)
         if data_provider is not None:
             self._data_provider = data_provider
         else:
             from ccbt.interface.data_provider import create_data_provider
+
             # Pass executor to data provider so it can use executor for commands
-            executor_for_provider = self._command_executor._executor if self._command_executor and hasattr(self._command_executor, "_executor") else None
+            executor_for_provider = (
+                self._command_executor._executor
+                if self._command_executor
+                and hasattr(self._command_executor, "_executor")
+                else None
+            )
             self._data_provider = create_data_provider(session, executor_for_provider)
 
     _WORKFLOW_TAB_WIDGET_IDS: ClassVar[dict[str, str]] = {
@@ -182,11 +190,15 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         "tab-torrents": "torrents-content",
         "tab-per-torrent": "per-torrent-content",
         "tab-per-peer": "per-peer-content",
+        "tab-xet": "xet-tab-content",
+        "tab-ipfs": "ipfs-tab-content",
+        "tab-messenger": "messenger-tab-content",
+        "tab-preferences": "preferences-content",
     }
 
     def compose(self) -> Any:  # pragma: no cover
         """Compose the main tabs container with side-by-side panes.
-        
+
         Note: Replaced Tabs with ButtonSelector for better visibility control.
         """
         from ccbt.interface.widgets.button_selector import ButtonSelector
@@ -204,22 +216,29 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             with Container(id="workflow-content"):
                 yield Static(_("Select a workflow tab"), id="workflow-placeholder")
 
-        # Right pane: Torrent Insight (Torrents + Per-Torrent + Per-Peer)
+        # Right pane: Torrent, XET & IPFS Insight
         with Container(id="torrent-insight-pane"):
             yield ButtonSelector(
                 [
                     ("tab-torrents", _("Torrents")),
                     ("tab-per-torrent", _("Per-Torrent")),
                     ("tab-per-peer", _("Per-Peer")),
+                    ("tab-xet", _("XET")),
+                    ("tab-ipfs", _("IPFS")),
+                    ("tab-messenger", _("Messenger")),
+                    ("tab-preferences", _("Preferences")),
                 ],
                 initial_selection="tab-torrents",
                 id="torrent-insight-selector",
             )
             with Container(id="torrent-insight-content"):
-                yield Static(_("Select a torrent insight tab"), id="insight-placeholder")
+                yield Static(
+                    _("Select a torrent insight tab"), id="insight-placeholder"
+                )
 
     def on_mount(self) -> None:  # type: ignore[override]  # pragma: no cover
         """Mount the main tabs container."""
+
         def initialize_tabs() -> None:
             self._initialize_tabs()
 
@@ -231,7 +250,9 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             from ccbt.interface.widgets.button_selector import ButtonSelector
 
             # Initialize workflow pane (left)
-            self._workflow_selector = self.query_one("#workflow-selector", ButtonSelector)  # type: ignore[attr-defined]
+            self._workflow_selector = self.query_one(
+                "#workflow-selector", ButtonSelector
+            )  # type: ignore[attr-defined]
             self._workflow_content = self.query_one("#workflow-content", Container)  # type: ignore[attr-defined]
             # Note: Ensure selector is active and content is visible
             if self._workflow_selector:
@@ -243,8 +264,12 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                 self._workflow_content.display = True  # type: ignore[attr-defined]
 
             # Initialize torrent insight pane (right)
-            self._torrent_insight_selector = self.query_one("#torrent-insight-selector", ButtonSelector)  # type: ignore[attr-defined]
-            self._torrent_insight_content = self.query_one("#torrent-insight-content", Container)  # type: ignore[attr-defined]
+            self._torrent_insight_selector = self.query_one(
+                "#torrent-insight-selector", ButtonSelector
+            )  # type: ignore[attr-defined]
+            self._torrent_insight_content = self.query_one(
+                "#torrent-insight-content", Container
+            )  # type: ignore[attr-defined]
             # Note: Ensure selector is active and content is visible
             if self._torrent_insight_selector:
                 self._torrent_insight_selector.active = "tab-torrents"  # type: ignore[attr-defined]
@@ -266,7 +291,6 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             message: LanguageChanged message with new locale
         """
         try:
-
             # Verify this is a LanguageChanged message
             if not hasattr(message, "locale"):
                 return
@@ -327,10 +351,14 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         widget_id = self._WORKFLOW_TAB_WIDGET_IDS.get(tab_id)
         placeholder_id = self._WORKFLOW_TAB_PLACEHOLDER_IDS.get(tab_id)
         if tab_id == self._active_workflow_tab_id and (
-            (widget_id and query_child_by_id(self._workflow_content, widget_id) is not None)
+            (
+                widget_id
+                and query_child_by_id(self._workflow_content, widget_id) is not None
+            )
             or (
                 placeholder_id
-                and query_child_by_id(self._workflow_content, placeholder_id) is not None
+                and query_child_by_id(self._workflow_content, placeholder_id)
+                is not None
             )
         ):
             return
@@ -341,12 +369,13 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         if tab_id == "tab-file-browser":
             # Load File Browser widget
             from ccbt.interface.widgets.file_browser import FileBrowserWidget
+
             if self._data_provider and self._command_executor:
                 try:
                     browser = FileBrowserWidget(
                         self._data_provider,
                         self._command_executor,
-                        id="file-browser-widget"
+                        id="file-browser-widget",
                     )
                     self._workflow_content.mount(browser)  # type: ignore[attr-defined]
                     # Note: Ensure widget is visible and properly mounted
@@ -375,25 +404,29 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         elif tab_id == "tab-controls":
             # Load Controls widget
             from ccbt.interface.widgets.torrent_controls import TorrentControlsWidget
+
             if self._data_provider and self._command_executor:
                 try:
                     controls = TorrentControlsWidget(
                         self._data_provider,
                         self._command_executor,
                         selected_hash_callback=self._on_torrent_selected_from_controls,
-                        id="torrent-controls-widget"
+                        id="torrent-controls-widget",
                     )
                     self._workflow_content.mount(controls)  # type: ignore[attr-defined]
                     # Note: Ensure widget is visible and properly mounted
                     controls.display = True  # type: ignore[attr-defined]
+
                     # Schedule refresh after mount completes
                     def refresh_after_mount() -> None:
                         import asyncio
+
                         try:
                             if hasattr(controls, "_refresh_torrent_list"):
                                 asyncio.create_task(controls._refresh_torrent_list())
                         except Exception:
                             pass
+
                     self.call_later(refresh_after_mount)  # type: ignore[attr-defined]
                 except Exception as e:
                     logger.debug("Error mounting TorrentControlsWidget: %s", e)
@@ -423,6 +456,8 @@ class MainTabsContainer(Container):  # type: ignore[misc]
 
     def _load_insight_tab_content_impl(self, tab_id: str) -> None:  # pragma: no cover
         """Load insight pane content (serialized; do not call directly)."""
+        _tab_t0 = time.monotonic()
+        logger.debug("dashboard_timing stage=tab_load_start tab=%s", tab_id)
         if not self._torrent_insight_content:
             return
 
@@ -440,6 +475,7 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         if tab_id == "tab-torrents":
             # Load TorrentsTabContent with nested sub-tabs
             from ccbt.interface.screens.torrents_tab import TorrentsTabContent
+
             if self._data_provider and self._command_executor:
                 # Pass callback if TorrentsTabContent supports it (optional for backward compatibility)
                 try:
@@ -447,14 +483,14 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                         self._data_provider,
                         self._command_executor,
                         selected_hash_callback=self._on_torrent_selected_from_list,
-                        id="torrents-content"
+                        id="torrents-content",
                     )
                 except TypeError:
                     # Fallback if callback not supported yet
                     content = TorrentsTabContent(
                         self._data_provider,
                         self._command_executor,
-                        id="torrents-content"
+                        id="torrents-content",
                     )
                 self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
                 content.display = True  # type: ignore[attr-defined]
@@ -472,6 +508,7 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         elif tab_id == "tab-per-torrent":
             # Load PerTorrentTabContent with executor
             from ccbt.interface.screens.per_torrent_tab import PerTorrentTabContent
+
             if self._data_provider and self._command_executor:
                 # Pass selected_info_hash if supported (optional for backward compatibility)
                 try:
@@ -479,14 +516,14 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                         self._data_provider,
                         self._command_executor,
                         selected_info_hash=self._selected_torrent_hash,
-                        id="per-torrent-content"
+                        id="per-torrent-content",
                     )
                 except TypeError:
                     # Fallback if selected_info_hash not supported yet
                     content = PerTorrentTabContent(
                         self._data_provider,
                         self._command_executor,
-                        id="per-torrent-content"
+                        id="per-torrent-content",
                     )
                     # Set selected hash after creation if widget supports it
                     if hasattr(content, "_selected_info_hash"):
@@ -504,14 +541,30 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                     Static,
                 )
             self._active_insight_tab_id = tab_id
+        elif tab_id == "tab-preferences":
+            from ccbt.interface.screens.preferences_tab import PreferencesTabContent
+
+            if self._command_executor:
+                content = PreferencesTabContent(
+                    self._command_executor, id="preferences-content"
+                )
+                self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
+                content.display = True  # type: ignore[attr-defined]
+            else:
+                mount_or_update_static(
+                    self._torrent_insight_content,
+                    "preferences-content",
+                    _("Preferences - executor not available"),
+                    Static,
+                )
+            self._active_insight_tab_id = tab_id
         elif tab_id == "tab-per-peer":
             # Load PerPeerTabContent
             from ccbt.interface.screens.per_peer_tab import PerPeerTabContent
+
             if self._data_provider and self._command_executor:
                 content = PerPeerTabContent(
-                    self._data_provider,
-                    self._command_executor,
-                    id="per-peer-content"
+                    self._data_provider, self._command_executor, id="per-peer-content"
                 )
                 self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
                 # Note: Ensure widget is visible
@@ -524,10 +577,74 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                     Static,
                 )
             self._active_insight_tab_id = tab_id
+        elif tab_id == "tab-xet":
+            from ccbt.interface.screens.xet_tab import XetTabContent
 
-    def _on_torrent_selected_from_controls(self, info_hash: str) -> None:  # pragma: no cover
+            if self._data_provider and self._command_executor:
+                content = XetTabContent(
+                    self._data_provider,
+                    self._command_executor,
+                    id="xet-tab-content",
+                )
+                self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
+                content.display = True  # type: ignore[attr-defined]
+            else:
+                mount_or_update_static(
+                    self._torrent_insight_content,
+                    "xet-tab-content",
+                    _("XET tab - Data provider or executor not available"),
+                    Static,
+                )
+            self._active_insight_tab_id = tab_id
+        elif tab_id == "tab-ipfs":
+            from ccbt.interface.screens.ipfs_tab import IpfsTabContent
+
+            if self._data_provider and self._command_executor:
+                content = IpfsTabContent(
+                    self._data_provider,
+                    self._command_executor,
+                    id="ipfs-tab-content",
+                )
+                self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
+                content.display = True  # type: ignore[attr-defined]
+            else:
+                mount_or_update_static(
+                    self._torrent_insight_content,
+                    "ipfs-tab-content",
+                    _("IPFS tab - Data provider or executor not available"),
+                    Static,
+                )
+            self._active_insight_tab_id = tab_id
+        elif tab_id == "tab-messenger":
+            from ccbt.interface.screens.messenger_tab import MessengerTabContent
+
+            if self._data_provider and self._command_executor:
+                content = MessengerTabContent(
+                    self._data_provider,
+                    self._command_executor,
+                    id="messenger-tab-content",
+                )
+                self._torrent_insight_content.mount(content)  # type: ignore[attr-defined]
+                content.display = True  # type: ignore[attr-defined]
+            else:
+                mount_or_update_static(
+                    self._torrent_insight_content,
+                    "messenger-tab-content",
+                    _("Messenger tab - Data provider or executor not available"),
+                    Static,
+                )
+            self._active_insight_tab_id = tab_id
+        logger.debug(
+            "dashboard_timing stage=tab_load_done tab=%s elapsed=%.3fs",
+            tab_id,
+            time.monotonic() - _tab_t0,
+        )
+
+    def _on_torrent_selected_from_controls(
+        self, info_hash: str
+    ) -> None:  # pragma: no cover
         """Handle torrent selection from Controls tab.
-        
+
         Args:
             info_hash: Selected torrent info hash
         """
@@ -538,8 +655,12 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                 app.selected_torrent_info_hash = info_hash  # type: ignore[attr-defined]
         # Update Per-Torrent tab if it's already mounted
         try:
-            per_torrent_content = self._torrent_insight_content.query_one("#per-torrent-content")  # type: ignore[attr-defined]
-            if per_torrent_content and hasattr(per_torrent_content, "set_selected_info_hash"):
+            per_torrent_content = self._torrent_insight_content.query_one(
+                "#per-torrent-content"
+            )  # type: ignore[attr-defined]
+            if per_torrent_content and hasattr(
+                per_torrent_content, "set_selected_info_hash"
+            ):
                 per_torrent_content.set_selected_info_hash(info_hash)  # type: ignore[attr-defined]
         except Exception:
             pass
@@ -552,9 +673,11 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             except Exception:
                 pass
 
-    def _on_torrent_selected_from_list(self, info_hash: str) -> None:  # pragma: no cover
+    def _on_torrent_selected_from_list(
+        self, info_hash: str
+    ) -> None:  # pragma: no cover
         """Handle torrent selection from Torrents list tab.
-        
+
         Args:
             info_hash: Selected torrent info hash
         """
@@ -565,8 +688,12 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                 app.selected_torrent_info_hash = info_hash  # type: ignore[attr-defined]
         # Update Per-Torrent tab if it's already mounted
         try:
-            per_torrent_content = self._torrent_insight_content.query_one("#per-torrent-content")  # type: ignore[attr-defined]
-            if per_torrent_content and hasattr(per_torrent_content, "set_selected_info_hash"):
+            per_torrent_content = self._torrent_insight_content.query_one(
+                "#per-torrent-content"
+            )  # type: ignore[attr-defined]
+            if per_torrent_content and hasattr(
+                per_torrent_content, "set_selected_info_hash"
+            ):
                 per_torrent_content.set_selected_info_hash(info_hash)  # type: ignore[attr-defined]
         except Exception:
             pass
@@ -574,9 +701,11 @@ class MainTabsContainer(Container):  # type: ignore[misc]
         if self._active_insight_tab_id == "tab-per-torrent":
             self._load_insight_tab_content("tab-per-torrent")
 
-    def on_button_selector_selection_changed(self, event: Any) -> None:  # pragma: no cover
+    def on_button_selector_selection_changed(
+        self, event: Any
+    ) -> None:  # pragma: no cover
         """Handle ButtonSelector selection change events.
-        
+
         Args:
             event: ButtonSelector.SelectionChanged message
         """
@@ -599,7 +728,9 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                     # Note: query_one() doesn't accept can_be_none parameter in Textual
                     # Use try/except pattern instead
                     try:
-                        file_browser = self._workflow_content.query_one("#file-browser-widget")  # type: ignore[attr-defined]
+                        file_browser = self._workflow_content.query_one(
+                            "#file-browser-widget"
+                        )  # type: ignore[attr-defined]
                         # Ensure widget is visible
                         file_browser.display = True  # type: ignore[attr-defined]
                         # Refresh file list after a brief delay to ensure widget is mounted
@@ -615,12 +746,15 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                     # Note: query_one() doesn't accept can_be_none parameter in Textual
                     # Use try/except pattern instead
                     try:
-                        controls = self._workflow_content.query_one("#torrent-controls-widget")  # type: ignore[attr-defined]
+                        controls = self._workflow_content.query_one(
+                            "#torrent-controls-widget"
+                        )  # type: ignore[attr-defined]
                         # Ensure widget is visible
                         controls.display = True  # type: ignore[attr-defined]
                         # Refresh torrent list after a brief delay to ensure widget is mounted
                         if hasattr(controls, "_refresh_torrent_list"):
                             import asyncio
+
                             asyncio.create_task(controls._refresh_torrent_list())
                     except Exception:
                         # Widget not found yet, will be available after mount
@@ -636,18 +770,27 @@ class MainTabsContainer(Container):  # type: ignore[misc]
             if selection_id == "tab-torrents":
                 try:
                     from ccbt.interface.screens.torrents_tab import TorrentsTabContent
+
                     # Note: query_one() doesn't accept can_be_none parameter in Textual
-                    torrents_content = self._torrent_insight_content.query_one(TorrentsTabContent)  # type: ignore[attr-defined]
+                    torrents_content = self._torrent_insight_content.query_one(
+                        TorrentsTabContent
+                    )  # type: ignore[attr-defined]
                     if torrents_content:
                         # Trigger refresh of active sub-tab
                         try:
                             from ccbt.interface.screens.torrents_tab import (
                                 GlobalTorrentsScreen,
                             )
-                            global_screen = torrents_content.query_one(GlobalTorrentsScreen)  # type: ignore[attr-defined]
-                            if global_screen and hasattr(global_screen, "refresh_torrents"):
+
+                            global_screen = torrents_content.query_one(
+                                GlobalTorrentsScreen
+                            )  # type: ignore[attr-defined]
+                            if global_screen and hasattr(
+                                global_screen, "refresh_torrents"
+                            ):
                                 # Note: refresh_torrents is async, use create_task
                                 import asyncio
+
                                 asyncio.create_task(global_screen.refresh_torrents())
                         except Exception:
                             pass
@@ -658,10 +801,12 @@ class MainTabsContainer(Container):  # type: ignore[misc]
                     from ccbt.interface.screens.per_torrent_tab import (
                         PerTorrentTabContent,
                     )
+
                     # Note: query_one() doesn't accept can_be_none parameter in Textual
-                    per_torrent_content = self._torrent_insight_content.query_one(PerTorrentTabContent)  # type: ignore[attr-defined]
+                    per_torrent_content = self._torrent_insight_content.query_one(
+                        PerTorrentTabContent
+                    )  # type: ignore[attr-defined]
                     if per_torrent_content and hasattr(per_torrent_content, "refresh"):
                         self.call_later(per_torrent_content.refresh)  # type: ignore[attr-defined]
                 except Exception:
                     pass
-

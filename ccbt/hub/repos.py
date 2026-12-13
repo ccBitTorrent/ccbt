@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -17,6 +18,29 @@ from pathlib import Path
 from typing import Optional
 
 REPO_TYPES = ("models", "datasets", "spaces")
+_OID_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_oid(oid: str) -> str:
+    """Validate a 64-character lowercase SHA-256 hex oid to prevent path traversal."""
+    cleaned = str(oid).strip().lower()
+    if not _OID_RE.fullmatch(cleaned):
+        msg = f"invalid LFS oid: {oid!r}"
+        raise ValueError(msg)
+    return cleaned
+
+
+def validate_repo_path(path: str) -> str:
+    """Normalize and validate an in-repo file path against traversal segments."""
+    if not path or "\x00" in path or "\\" in path:
+        msg = f"invalid repository file path: {path!r}"
+        raise ValueError(msg)
+    cleaned = path.lstrip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        msg = f"invalid repository file path: {path!r}"
+        raise ValueError(msg)
+    return "/".join(parts)
 
 
 def repo_type_path(repo_type: str) -> str:
@@ -50,6 +74,8 @@ class RepoStore:
         self.objects_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.db = sqlite3.connect(str(self.root / "hub.db"), check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS repos (
                    repo_id TEXT PRIMARY KEY,
@@ -106,6 +132,14 @@ class RepoStore:
                 is not None
             )
 
+    def is_private(self, repo_id: str) -> bool:
+        """Return whether ``repo_id`` is marked private."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT private FROM repos WHERE repo_id = ?", (repo_id,)
+            ).fetchone()
+            return bool(row[0]) if row else False
+
     def ensure_repo(self, repo_id: str) -> None:
         """Public method."""
         if not self.repo_exists(repo_id):
@@ -122,14 +156,27 @@ class RepoStore:
     # --------------------------------------------------------------- files
     def put_file(self, repo_id: str, entry: RepoFile) -> None:
         """Public method."""
+        safe_path = validate_repo_path(entry.path)
+        safe_oid = validate_oid(entry.oid)
         self.ensure_repo(repo_id)
         with self._lock:
             self.db.execute(
                 """INSERT OR REPLACE INTO repo_files
                    (repo_id, path, oid, size, xet_file_hash) VALUES (?, ?, ?, ?, ?)""",
-                (repo_id, entry.path, entry.oid, entry.size, entry.xet_file_hash),
+                (repo_id, safe_path, safe_oid, entry.size, entry.xet_file_hash),
             )
             self.db.commit()
+
+    def delete_file(self, repo_id: str, path: str) -> bool:
+        """Delete a file manifest entry from ``repo_id``."""
+        safe_path = validate_repo_path(path)
+        with self._lock:
+            cur = self.db.execute(
+                "DELETE FROM repo_files WHERE repo_id = ? AND path = ?",
+                (repo_id, safe_path),
+            )
+            self.db.commit()
+            return cur.rowcount > 0
 
     def list_files(self, repo_id: str) -> list[RepoFile]:
         """Public method."""
@@ -163,6 +210,7 @@ class RepoStore:
         self, oid: str, size: int, xet_file_hash: Optional[str] = None
     ) -> None:
         """Public method."""
+        safe_oid = validate_oid(oid)
         with self._lock:
             self.db.execute(
                 """INSERT INTO lfs_objects (oid, size, xet_file_hash, created_at)
@@ -170,36 +218,45 @@ class RepoStore:
                    ON CONFLICT(oid) DO UPDATE SET
                      xet_file_hash = COALESCE(excluded.xet_file_hash, lfs_objects.xet_file_hash),
                      size = excluded.size""",
-                (oid, size, xet_file_hash, time.time()),
+                (safe_oid, size, xet_file_hash, time.time()),
             )
             self.db.commit()
 
     def get_object_info(self, oid: str) -> Optional[tuple[int, Optional[str]]]:
         """Public method."""
+        try:
+            safe_oid = validate_oid(oid)
+        except ValueError:
+            return None
         with self._lock:
             row = self.db.execute(
-                "SELECT size, xet_file_hash FROM lfs_objects WHERE oid = ?", (oid,)
+                "SELECT size, xet_file_hash FROM lfs_objects WHERE oid = ?",
+                (safe_oid,),
             ).fetchone()
         return (row[0], row[1]) if row else None
 
     def object_path(self, oid: str) -> Path:
         """Public method."""
-        return self.objects_dir / oid
+        return self.objects_dir / validate_oid(oid)
 
     def put_object_bytes(self, oid: str, data: bytes) -> None:
         """Public method."""
-        if hashlib.sha256(data).hexdigest() != oid:
+        safe_oid = validate_oid(oid)
+        if hashlib.sha256(data).hexdigest() != safe_oid:
             msg = "LFS object bytes do not match oid"
             raise ValueError(msg)
-        path = self.object_path(oid)
-        tmp = path.with_name(oid + ".tmp")
+        path = self.object_path(safe_oid)
+        tmp = path.with_name(safe_oid + ".tmp")
         tmp.write_bytes(data)
         tmp.replace(path)
-        self.register_object(oid, len(data))
+        self.register_object(safe_oid, len(data))
 
     def get_object_bytes(self, oid: str) -> Optional[bytes]:
         """Public method."""
-        path = self.object_path(oid)
+        try:
+            path = self.object_path(oid)
+        except ValueError:
+            return None
         return path.read_bytes() if path.exists() else None
 
 

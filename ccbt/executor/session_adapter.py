@@ -607,6 +607,232 @@ class SessionAdapter(ABC):
     ) -> dict[str, Any]:
         """Update live policy for all runtimes in a workspace."""
 
+    # IPFS operations (implemented in both LocalSessionAdapter and DaemonSessionAdapter)
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get comprehensive IPFS runtime status."""
+        raise NotImplementedError
+
+    async def enable_ipfs(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Enable/start IPFS protocol."""
+        raise NotImplementedError
+
+    async def disable_ipfs(self) -> dict[str, Any]:
+        """Disable/stop IPFS protocol."""
+        raise NotImplementedError
+
+    async def ipfs_add(
+        self,
+        *,
+        path: Optional[str] = None,
+        text: Optional[str] = None,
+        data_hex: Optional[str] = None,
+        pin: bool = False,
+    ) -> dict[str, Any]:
+        """Add file, directory, or raw content to IPFS."""
+        raise NotImplementedError
+
+    async def ipfs_get(
+        self,
+        cid: str,
+        *,
+        output_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve IPFS content by CID or ipfs:// URI."""
+        raise NotImplementedError
+
+    async def ipfs_pin(self, cid: str) -> dict[str, Any]:
+        """Pin IPFS content by CID."""
+        raise NotImplementedError
+
+    async def ipfs_unpin(self, cid: str) -> dict[str, Any]:
+        """Unpin IPFS content by CID."""
+        raise NotImplementedError
+
+    async def ipfs_list_content(self) -> list[dict[str, Any]]:
+        """List all tracked IPFS content items."""
+        raise NotImplementedError
+
+    async def ipfs_get_stats(
+        self,
+        *,
+        cid: Optional[str] = None,
+        all_stats: bool = False,
+    ) -> dict[str, Any]:
+        """Get IPFS content statistics."""
+        raise NotImplementedError
+
+    async def ipfs_list_peers(self) -> list[dict[str, Any]]:
+        """List connected IPFS swarm peers."""
+        raise NotImplementedError
+
+    async def ipfs_connect_peer(self, multiaddr: str) -> dict[str, Any]:
+        """Connect to an IPFS peer multiaddr."""
+        raise NotImplementedError
+
+    async def ipfs_disconnect_peer(self, peer_id: str) -> dict[str, Any]:
+        """Disconnect from an IPFS peer."""
+        raise NotImplementedError
+
+    async def ipfs_find_providers(self, cid: str) -> dict[str, Any]:
+        """Find IPFS DHT providers for a CID."""
+        raise NotImplementedError
+
+    async def ipfs_manage_gateway(
+        self, action: str, gateway_url: str
+    ) -> dict[str, Any]:
+        """Add or remove an IPFS HTTP gateway URL."""
+        raise NotImplementedError
+
+    # XET Magic & P2P Messenger adapter methods
+    async def xet_get_magic(self, workspace_id: Optional[str] = None) -> dict[str, Any]:
+        """Get active XET magic number profile."""
+        raise NotImplementedError
+
+    async def xet_set_magic(
+        self,
+        *,
+        mode: str = "hf_default",
+        custom_magic: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        reject_magic_mismatch: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Configure XET magic number profile."""
+        raise NotImplementedError
+
+    async def msg_get_status(self) -> dict[str, Any]:
+        """Get P2P messenger & relay status."""
+        raise NotImplementedError
+
+    async def msg_get_identity(self) -> dict[str, Any]:
+        """Get local Ed25519 messenger identity."""
+        raise NotImplementedError
+
+    async def msg_add_contact(
+        self,
+        *,
+        public_key: str,
+        alias: str,
+        trusted: bool = True,
+        notes: str = "",
+        relay_hints: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Add or update a messenger contact."""
+        raise NotImplementedError
+
+    async def msg_remove_contact(self, public_key: str) -> dict[str, Any]:
+        """Remove a messenger contact."""
+        raise NotImplementedError
+
+    async def msg_list_contacts(self) -> list[dict[str, Any]]:
+        """List messenger contacts."""
+        raise NotImplementedError
+
+    async def msg_create_room(
+        self,
+        *,
+        name: str,
+        members: Optional[list[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create a multi-peer or workspace room."""
+        raise NotImplementedError
+
+    async def msg_list_rooms(self) -> list[dict[str, Any]]:
+        """List messenger rooms."""
+        raise NotImplementedError
+
+    async def msg_send(
+        self,
+        *,
+        text: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send an E2EE text message."""
+        raise NotImplementedError
+
+    async def msg_send_attachment(
+        self,
+        *,
+        file_path: str,
+        caption: str = "",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        transport: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Encrypt and send a file attachment."""
+        raise NotImplementedError
+
+    async def msg_fetch_attachment(
+        self, *, msg_id: str, output_path: str
+    ) -> dict[str, Any]:
+        """Decrypt and save a received attachment."""
+        raise NotImplementedError
+
+    async def msg_share_workspace(
+        self,
+        *,
+        folder_path: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        sync_mode: str = "best_effort",
+        include_magic_seed: bool = True,
+    ) -> dict[str, Any]:
+        """Send an E2EE XET workspace invite."""
+        raise NotImplementedError
+
+    async def msg_accept_invite(self, *, msg_id: str) -> dict[str, Any]:
+        """Accept an E2EE XET workspace invite."""
+        raise NotImplementedError
+
+    async def msg_publish_file_update(
+        self,
+        *,
+        workspace_id: str,
+        folder_root: str,
+        relative_path: str,
+        change_type: str = "modified",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Publish a live E2EE XET file delta card."""
+        raise NotImplementedError
+
+    async def msg_list_messages(
+        self, *, room_id: Optional[str] = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """List decrypted messages."""
+        raise NotImplementedError
+
+    async def msg_mark_read(self, *, room_id: str) -> dict[str, Any]:
+        """Reset unread count for a room."""
+        raise NotImplementedError
+
+    async def msg_sync_offline(self) -> dict[str, Any]:
+        """Sync blind secure relays and offline mailboxes."""
+        raise NotImplementedError
+
+    async def msg_get_relay_status(self) -> dict[str, Any]:
+        """Get blind secure relay & offline inbox status."""
+        raise NotImplementedError
+
+    async def msg_configure_relay(
+        self,
+        *,
+        enable_secure_relay: Optional[bool] = None,
+        relay_urls: Optional[list[str]] = None,
+        auth_token: Optional[str] = None,
+        secure_relay_only: Optional[bool] = None,
+        trusted_relay_peers: Optional[list[str]] = None,
+        enable_dht_offline_inbox: Optional[bool] = None,
+        offline_store_backend: Optional[str] = None,
+        offline_ttl_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Configure secure relay parameters at runtime."""
+        raise NotImplementedError
+
     @abstractmethod
     async def start_media_stream(
         self,
@@ -1923,9 +2149,10 @@ class LocalSessionAdapter(SessionAdapter):
             if hasattr(ipfs_protocol, "get_protocol_info")
             else {}
         )
+        is_enabled = bool(protocol_info.get("enabled", True))
         return ProtocolInfo(
-            enabled=True,
-            status="active",
+            enabled=is_enabled,
+            status="active" if is_enabled else "disconnected",
             details={
                 "protocol_type": "ipfs",
                 **protocol_info,
@@ -2041,6 +2268,538 @@ class LocalSessionAdapter(SessionAdapter):
             msg = f"XET workspace not found: {workspace_id_hex}"
             raise ValueError(msg)
         return result
+
+    def _resolve_local_ipfs(self, *, create_if_missing: bool = True) -> Optional[Any]:
+        """Return ``IPFSProtocol`` from ``self.session_manager``."""
+        from ccbt.protocols.base import ProtocolType
+        from ccbt.protocols.ipfs import IPFSProtocol
+
+        getter = getattr(self.session_manager, "get_ipfs_protocol_instance", None)
+        if callable(getter):
+            proto = getter(create_if_missing=create_if_missing)
+            if isinstance(proto, IPFSProtocol):
+                return proto
+
+        protocol_manager = getattr(self.session_manager, "protocol_manager", None)
+        if protocol_manager is not None:
+            proto = protocol_manager.get_protocol(ProtocolType.IPFS)
+            if isinstance(proto, IPFSProtocol):
+                return proto
+
+        protocols = getattr(self.session_manager, "protocols", None)
+        if isinstance(protocols, list):
+            for p in protocols:
+                if isinstance(p, IPFSProtocol):
+                    return p
+        elif isinstance(protocols, dict):
+            for p in protocols.values():
+                if isinstance(p, IPFSProtocol):
+                    return p
+
+        if create_if_missing:
+            proto = IPFSProtocol(
+                session_manager=self.session_manager,
+                enable_local_fallback=True,
+            )
+            cfg = getattr(self.session_manager, "config", None)
+            if cfg is not None:
+                proto.configure_from_config(cfg)
+            proto.activate_embedded()
+            if protocol_manager is not None and hasattr(
+                protocol_manager, "register_protocol"
+            ):
+                protocol_manager.register_protocol(proto)
+            return proto
+        return None
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get comprehensive IPFS runtime status."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            return {
+                "enabled": False,
+                "daemon_connected": False,
+                "local_fallback_active": False,
+                "mode": "unavailable",
+                "state": "disconnected",
+                "peer_count": 0,
+                "content_count": 0,
+                "pinned_count": 0,
+                "total_bytes": 0,
+                "gateway_urls": [],
+            }
+        return proto.get_status_summary()
+
+    async def enable_ipfs(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Enable/start IPFS protocol."""
+        enabler = getattr(self.session_manager, "enable_ipfs_protocol", None)
+        if callable(enabler):
+            return await enabler(probe_daemon=probe_daemon)
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if probe_daemon:
+            await proto.start_managed(probe_timeout=1.5)
+        else:
+            proto.activate_embedded()
+        return proto.get_status_summary()
+
+    async def disable_ipfs(self) -> dict[str, Any]:
+        """Disable/stop IPFS protocol."""
+        disabler = getattr(self.session_manager, "disable_ipfs_protocol", None)
+        if callable(disabler):
+            return await disabler()
+        proto = self._resolve_local_ipfs(create_if_missing=False)
+        if proto is not None:
+            await proto.stop()
+            return proto.get_status_summary()
+        return {
+            "enabled": False,
+            "daemon_connected": False,
+            "local_fallback_active": False,
+            "mode": "disconnected",
+            "state": "disconnected",
+            "peer_count": 0,
+            "content_count": 0,
+            "pinned_count": 0,
+        }
+
+    async def ipfs_add(
+        self,
+        *,
+        path: Optional[str] = None,
+        text: Optional[str] = None,
+        data_hex: Optional[str] = None,
+        pin: bool = False,
+    ) -> dict[str, Any]:
+        """Add file, directory, or raw content to IPFS."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if not proto._is_operational():  # noqa: SLF001
+            proto.activate_embedded()
+        if path:
+            return await proto.add_path(path, pin=pin)
+        raw = (
+            bytes.fromhex(data_hex)
+            if data_hex is not None
+            else (text or "").encode("utf-8")
+        )
+        cid = await proto.add_content(raw)
+        if not cid:
+            msg = "IPFS returned empty CID"
+            raise RuntimeError(msg)
+        if pin:
+            await proto.pin_content(cid)
+        return {
+            "cid": cid,
+            "size": len(raw),
+            "pinned": cid in proto._pinned_cids,  # noqa: SLF001
+            "name": "",
+            "is_dir": False,
+            "file_count": 1,
+        }
+
+    async def ipfs_get(
+        self,
+        cid: str,
+        *,
+        output_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve IPFS content by CID or ipfs:// URI."""
+        import base64
+
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if not proto._is_operational():  # noqa: SLF001
+            proto.activate_embedded()
+        if output_path:
+            saved = await proto.get_to_path(cid, output_path)
+            if saved is None:
+                msg = f"IPFS content not found: {cid}"
+                raise LookupError(msg)
+            return saved
+        payload = await proto.get_content(cid)
+        if payload is None:
+            msg = f"IPFS content not found: {cid}"
+            raise LookupError(msg)
+        preview = payload[:4096].decode("utf-8", errors="replace")
+        return {
+            "cid": cid,
+            "size": len(payload),
+            "preview": preview,
+            "data_b64": base64.b64encode(payload).decode("ascii")
+            if len(payload) <= 1_048_576
+            else None,
+        }
+
+    async def ipfs_pin(self, cid: str) -> dict[str, Any]:
+        """Pin IPFS content by CID."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if not proto._is_operational():  # noqa: SLF001
+            proto.activate_embedded()
+        ok = await proto.pin_content(cid)
+        return {"cid": cid, "pinned": bool(ok)}
+
+    async def ipfs_unpin(self, cid: str) -> dict[str, Any]:
+        """Unpin IPFS content by CID."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if not proto._is_operational():  # noqa: SLF001
+            proto.activate_embedded()
+        ok = await proto.unpin_content(cid)
+        return {"cid": cid, "pinned": False, "unpinned": bool(ok)}
+
+    async def ipfs_list_content(self) -> list[dict[str, Any]]:
+        """List all tracked IPFS content items."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            return []
+        stats_map = proto.get_all_content_stats()
+        items = [{"cid": cid_key, **meta} for cid_key, meta in stats_map.items()]
+        items.sort(
+            key=lambda x: float(x.get("last_accessed") or 0.0),
+            reverse=True,
+        )
+        return items
+
+    async def ipfs_get_stats(
+        self,
+        *,
+        cid: Optional[str] = None,
+        all_stats: bool = False,
+    ) -> dict[str, Any]:
+        """Get IPFS content statistics."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            return {"stats": {}}
+        if all_stats or not cid:
+            return {"stats": proto.get_all_content_stats()}
+        single = proto.get_content_stats(cid)
+        if single is None:
+            msg = f"No IPFS stats found for CID: {cid}"
+            raise LookupError(msg)
+        return {"cid": cid, "stats": single}
+
+    async def ipfs_list_peers(self) -> list[dict[str, Any]]:
+        """List connected IPFS swarm peers."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            return []
+        peers_map = proto.get_ipfs_peers()
+        return [
+            {
+                "peer_id": p.peer_id,
+                "multiaddr": p.multiaddr,
+                "protocols": list(p.protocols),
+                "last_seen": p.last_seen,
+                "bytes_sent": p.bytes_sent,
+                "bytes_received": p.bytes_received,
+            }
+            for p in peers_map.values()
+        ]
+
+    async def ipfs_connect_peer(self, multiaddr: str) -> dict[str, Any]:
+        """Connect to an IPFS peer multiaddr."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if not proto._is_operational():  # noqa: SLF001
+            proto.activate_embedded()
+        ok = await proto.connect_multiaddr(multiaddr)
+        return {"multiaddr": multiaddr, "connected": bool(ok)}
+
+    async def ipfs_disconnect_peer(self, peer_id: str) -> dict[str, Any]:
+        """Disconnect from an IPFS peer."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is not None:
+            await proto.disconnect_peer(peer_id)
+        return {"peer_id": peer_id, "disconnected": True}
+
+    async def ipfs_find_providers(self, cid: str) -> dict[str, Any]:
+        """Find IPFS DHT providers for a CID."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            return {"cid": cid, "providers": []}
+        providers = await proto.find_providers(cid)
+        return {"cid": cid, "providers": providers, "count": len(providers)}
+
+    async def ipfs_manage_gateway(
+        self, action: str, gateway_url: str
+    ) -> dict[str, Any]:
+        """Add or remove an IPFS HTTP gateway URL."""
+        proto = self._resolve_local_ipfs(create_if_missing=True)
+        if proto is None:
+            msg = "IPFS protocol unavailable"
+            raise RuntimeError(msg)
+        if action == "add":
+            proto.add_gateway(gateway_url)
+        elif action == "remove":
+            proto.remove_gateway(gateway_url)
+        else:
+            msg = f"Unknown gateway action: {action}"
+            raise ValueError(msg)
+        return {
+            "action": action,
+            "gateway_url": gateway_url,
+            "gateway_urls": list(proto.ipfs_gateway_urls),
+        }
+
+    def _resolve_local_messenger(self) -> Any:
+        """Resolve or create local P2PMessengerService."""
+        getter = getattr(self.session_manager, "get_messenger_service", None)
+        if callable(getter):
+            return getter()
+        svc = getattr(self, "_fallback_messenger_service", None)
+        if svc is None:
+            from ccbt.messenger.service import P2PMessengerService
+
+            cfg = getattr(self.session_manager, "config", None)
+            svc = P2PMessengerService(
+                config=cfg,
+                ipfs_protocol=self._resolve_local_ipfs(create_if_missing=False),
+            )
+            self._fallback_messenger_service = svc
+        return svc
+
+    async def xet_get_magic(self, workspace_id: Optional[str] = None) -> dict[str, Any]:
+        """Get active XET magic number profile."""
+        from ccbt.storage.xet_magic import get_xet_magic_registry
+
+        reg = get_xet_magic_registry()
+        if workspace_id:
+            return reg.resolve(workspace_id).to_public_dict()
+        return reg.get_status()
+
+    async def xet_set_magic(
+        self,
+        *,
+        mode: str = "hf_default",
+        custom_magic: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        reject_magic_mismatch: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Configure XET magic number profile locally."""
+        from ccbt.storage.xet_magic import get_xet_magic_registry
+
+        reg = get_xet_magic_registry()
+        cfg = getattr(self.session_manager, "config", None)
+        xet_cfg = getattr(cfg, "xet_sync", None) if cfg else None
+        if workspace_id:
+            prof = reg.bind_workspace(
+                workspace_id, mode=mode, custom_magic=custom_magic
+            )
+        elif mode == "hf_default" or not custom_magic:
+            prof = reg.reset_default()
+            if xet_cfg is not None:
+                xet_cfg.magic_mode = "hf_default"
+                xet_cfg.custom_magic = None
+                if reject_magic_mismatch is not None:
+                    xet_cfg.reject_magic_mismatch = bool(reject_magic_mismatch)
+        else:
+            prof = reg.set_default(custom_magic, mode=mode)
+            if xet_cfg is not None:
+                xet_cfg.magic_mode = mode
+                xet_cfg.custom_magic = custom_magic
+                if reject_magic_mismatch is not None:
+                    xet_cfg.reject_magic_mismatch = bool(reject_magic_mismatch)
+        res = prof.to_public_dict()
+        res["workspace_id"] = workspace_id
+        res["reject_magic_mismatch"] = (
+            bool(reject_magic_mismatch)
+            if reject_magic_mismatch is not None
+            else bool(getattr(xet_cfg, "reject_magic_mismatch", True))
+        )
+        return res
+
+    async def msg_get_status(self) -> dict[str, Any]:
+        """Get local messenger status."""
+        return self._resolve_local_messenger().get_status()
+
+    async def msg_get_identity(self) -> dict[str, Any]:
+        """Get local messenger Ed25519 identity."""
+        return self._resolve_local_messenger().get_identity()
+
+    async def msg_add_contact(
+        self,
+        *,
+        public_key: str,
+        alias: str,
+        trusted: bool = True,
+        notes: str = "",
+        relay_hints: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Add or update contact locally."""
+        return self._resolve_local_messenger().add_contact(
+            public_key,
+            alias,
+            trusted=trusted,
+            notes=notes,
+            relay_hints=relay_hints,
+        )
+
+    async def msg_remove_contact(self, public_key: str) -> dict[str, Any]:
+        """Remove contact locally."""
+        removed = self._resolve_local_messenger().remove_contact(public_key)
+        return {"public_key": public_key, "removed": removed}
+
+    async def msg_list_contacts(self) -> list[dict[str, Any]]:
+        """List contacts locally."""
+        return self._resolve_local_messenger().list_contacts()
+
+    async def msg_create_room(
+        self,
+        *,
+        name: str,
+        members: Optional[list[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create room locally."""
+        return await self._resolve_local_messenger().create_room(
+            name, members=members, workspace_id=workspace_id
+        )
+
+    async def msg_list_rooms(self) -> list[dict[str, Any]]:
+        """List rooms locally."""
+        return self._resolve_local_messenger().list_rooms()
+
+    async def msg_send(
+        self,
+        *,
+        text: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send E2EE message locally."""
+        return await self._resolve_local_messenger().send_message(
+            text,
+            recipient_pk_hex=recipient,
+            room_id=room_id,
+            reply_to=reply_to,
+        )
+
+    async def msg_send_attachment(
+        self,
+        *,
+        file_path: str,
+        caption: str = "",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        transport: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Encrypt and send file attachment locally."""
+        return await self._resolve_local_messenger().send_attachment(
+            Path(file_path),
+            caption=caption,
+            recipient_pk_hex=recipient,
+            room_id=room_id,
+            transport=transport,
+        )
+
+    async def msg_fetch_attachment(
+        self, *, msg_id: str, output_path: str
+    ) -> dict[str, Any]:
+        """Decrypt and save received attachment locally."""
+        return await self._resolve_local_messenger().fetch_attachment(
+            msg_id, Path(output_path)
+        )
+
+    async def msg_share_workspace(
+        self,
+        *,
+        folder_path: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        sync_mode: str = "best_effort",
+        include_magic_seed: bool = True,
+    ) -> dict[str, Any]:
+        """Send E2EE XET workspace invite locally."""
+        return await self._resolve_local_messenger().share_workspace(
+            Path(folder_path),
+            recipient_pk_hex=recipient,
+            room_id=room_id,
+            sync_mode=sync_mode,
+            include_magic_seed=include_magic_seed,
+        )
+
+    async def msg_accept_invite(self, *, msg_id: str) -> dict[str, Any]:
+        """Accept E2EE XET workspace invite locally."""
+        return self._resolve_local_messenger().accept_workspace_invite(msg_id)
+
+    async def msg_publish_file_update(
+        self,
+        *,
+        workspace_id: str,
+        folder_root: str,
+        relative_path: str,
+        change_type: str = "modified",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Publish live E2EE XET file delta card locally."""
+        return await self._resolve_local_messenger().publish_file_update(
+            workspace_id=workspace_id,
+            folder_root=Path(folder_root),
+            relative_path=relative_path,
+            change_type=change_type,
+            recipient_pk_hex=recipient,
+            room_id=room_id,
+        )
+
+    async def msg_list_messages(
+        self, *, room_id: Optional[str] = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """List decrypted messages locally."""
+        return self._resolve_local_messenger().list_messages(room_id, limit=limit)
+
+    async def msg_mark_read(self, *, room_id: str) -> dict[str, Any]:
+        """Mark room read locally."""
+        self._resolve_local_messenger().mark_read(room_id)
+        return {"room_id": room_id, "marked_read": True}
+
+    async def msg_sync_offline(self) -> dict[str, Any]:
+        """Sync blind relays & offline mailboxes locally."""
+        return await self._resolve_local_messenger().sync_offline_and_relays()
+
+    async def msg_get_relay_status(self) -> dict[str, Any]:
+        """Get secure relay status locally."""
+        return self._resolve_local_messenger().relay.get_status()
+
+    async def msg_configure_relay(
+        self,
+        *,
+        enable_secure_relay: Optional[bool] = None,
+        relay_urls: Optional[list[str]] = None,
+        auth_token: Optional[str] = None,
+        secure_relay_only: Optional[bool] = None,
+        trusted_relay_peers: Optional[list[str]] = None,
+        enable_dht_offline_inbox: Optional[bool] = None,
+        offline_store_backend: Optional[str] = None,
+        offline_ttl_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Configure secure relay parameters locally."""
+        svc = self._resolve_local_messenger()
+        return svc.relay.configure(
+            enable_secure_relay=enable_secure_relay,
+            relay_urls=relay_urls,
+            auth_token=auth_token,
+            secure_relay_only=secure_relay_only,
+            trusted_relay_peers=trusted_relay_peers,
+            enable_dht_offline_inbox=enable_dht_offline_inbox,
+            offline_store_backend=offline_store_backend,
+            offline_ttl_seconds=offline_ttl_seconds,
+        )
 
     async def start_media_stream(
         self,
@@ -2879,6 +3638,289 @@ class DaemonSessionAdapter(SessionAdapter):
             allowlist_path=allowlist_path,
             require_signed_metadata=require_signed_metadata,
             hash_algorithm=hash_algorithm,
+        )
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get comprehensive IPFS runtime status via daemon IPC."""
+        return await self.ipc_client.get_ipfs_status()
+
+    async def enable_ipfs(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Enable IPFS protocol via daemon IPC."""
+        return await self.ipc_client.enable_ipfs(probe_daemon=probe_daemon)
+
+    async def disable_ipfs(self) -> dict[str, Any]:
+        """Disable IPFS protocol via daemon IPC."""
+        return await self.ipc_client.disable_ipfs()
+
+    async def ipfs_add(
+        self,
+        *,
+        path: Optional[str] = None,
+        text: Optional[str] = None,
+        data_hex: Optional[str] = None,
+        pin: bool = False,
+    ) -> dict[str, Any]:
+        """Add content to IPFS via daemon IPC."""
+        return await self.ipc_client.ipfs_add(
+            path=path,
+            text=text,
+            data_hex=data_hex,
+            pin=pin,
+        )
+
+    async def ipfs_get(
+        self,
+        cid: str,
+        *,
+        output_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve IPFS content via daemon IPC."""
+        return await self.ipc_client.ipfs_get(cid, output_path=output_path)
+
+    async def ipfs_pin(self, cid: str) -> dict[str, Any]:
+        """Pin IPFS content via daemon IPC."""
+        return await self.ipc_client.ipfs_pin(cid)
+
+    async def ipfs_unpin(self, cid: str) -> dict[str, Any]:
+        """Unpin IPFS content via daemon IPC."""
+        return await self.ipc_client.ipfs_unpin(cid)
+
+    async def ipfs_list_content(self) -> list[dict[str, Any]]:
+        """List IPFS content via daemon IPC."""
+        res = await self.ipc_client.ipfs_list_content()
+        items = res.get("content", []) if isinstance(res, dict) else res
+        return list(items) if isinstance(items, list) else []
+
+    async def ipfs_get_stats(
+        self,
+        *,
+        cid: Optional[str] = None,
+        all_stats: bool = False,
+    ) -> dict[str, Any]:
+        """Get IPFS stats via daemon IPC."""
+        return await self.ipc_client.ipfs_get_stats(cid=cid, all_stats=all_stats)
+
+    async def ipfs_list_peers(self) -> list[dict[str, Any]]:
+        """List IPFS peers via daemon IPC."""
+        res = await self.ipc_client.ipfs_list_peers()
+        peers = res.get("peers", []) if isinstance(res, dict) else res
+        return list(peers) if isinstance(peers, list) else []
+
+    async def ipfs_connect_peer(self, multiaddr: str) -> dict[str, Any]:
+        """Connect to IPFS peer via daemon IPC."""
+        return await self.ipc_client.ipfs_connect_peer(multiaddr)
+
+    async def ipfs_disconnect_peer(self, peer_id: str) -> dict[str, Any]:
+        """Disconnect from IPFS peer via daemon IPC."""
+        return await self.ipc_client.ipfs_disconnect_peer(peer_id)
+
+    async def ipfs_find_providers(self, cid: str) -> dict[str, Any]:
+        """Find IPFS providers via daemon IPC."""
+        return await self.ipc_client.ipfs_find_providers(cid)
+
+    async def ipfs_manage_gateway(
+        self, action: str, gateway_url: str
+    ) -> dict[str, Any]:
+        """Add or remove IPFS gateway via daemon IPC."""
+        return await self.ipc_client.ipfs_manage_gateway(action, gateway_url)
+
+    async def xet_get_magic(self, workspace_id: Optional[str] = None) -> dict[str, Any]:
+        """Get XET magic profile via daemon IPC."""
+        return await self.ipc_client.xet_get_magic(workspace_id=workspace_id)
+
+    async def xet_set_magic(
+        self,
+        *,
+        mode: str = "hf_default",
+        custom_magic: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        reject_magic_mismatch: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Configure XET magic profile via daemon IPC."""
+        return await self.ipc_client.xet_set_magic(
+            mode=mode,
+            custom_magic=custom_magic,
+            workspace_id=workspace_id,
+            reject_magic_mismatch=reject_magic_mismatch,
+        )
+
+    async def msg_get_status(self) -> dict[str, Any]:
+        """Get messenger status via daemon IPC."""
+        return await self.ipc_client.msg_get_status()
+
+    async def msg_get_identity(self) -> dict[str, Any]:
+        """Get messenger identity via daemon IPC."""
+        return await self.ipc_client.msg_get_identity()
+
+    async def msg_add_contact(
+        self,
+        *,
+        public_key: str,
+        alias: str,
+        trusted: bool = True,
+        notes: str = "",
+        relay_hints: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Add contact via daemon IPC."""
+        return await self.ipc_client.msg_add_contact(
+            public_key=public_key,
+            alias=alias,
+            trusted=trusted,
+            notes=notes,
+            relay_hints=relay_hints,
+        )
+
+    async def msg_remove_contact(self, public_key: str) -> dict[str, Any]:
+        """Remove contact via daemon IPC."""
+        return await self.ipc_client.msg_remove_contact(public_key)
+
+    async def msg_list_contacts(self) -> list[dict[str, Any]]:
+        """List contacts via daemon IPC."""
+        res = await self.ipc_client.msg_list_contacts()
+        items = res.get("contacts", []) if isinstance(res, dict) else res
+        return list(items) if isinstance(items, list) else []
+
+    async def msg_create_room(
+        self,
+        *,
+        name: str,
+        members: Optional[list[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create room via daemon IPC."""
+        return await self.ipc_client.msg_create_room(
+            name=name, members=members, workspace_id=workspace_id
+        )
+
+    async def msg_list_rooms(self) -> list[dict[str, Any]]:
+        """List rooms via daemon IPC."""
+        res = await self.ipc_client.msg_list_rooms()
+        items = res.get("rooms", []) if isinstance(res, dict) else res
+        return list(items) if isinstance(items, list) else []
+
+    async def msg_send(
+        self,
+        *,
+        text: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send message via daemon IPC."""
+        return await self.ipc_client.msg_send(
+            text=text, recipient=recipient, room_id=room_id, reply_to=reply_to
+        )
+
+    async def msg_send_attachment(
+        self,
+        *,
+        file_path: str,
+        caption: str = "",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        transport: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send attachment via daemon IPC."""
+        return await self.ipc_client.msg_send_attachment(
+            file_path=file_path,
+            caption=caption,
+            recipient=recipient,
+            room_id=room_id,
+            transport=transport,
+        )
+
+    async def msg_fetch_attachment(
+        self, *, msg_id: str, output_path: str
+    ) -> dict[str, Any]:
+        """Fetch attachment via daemon IPC."""
+        return await self.ipc_client.msg_fetch_attachment(
+            msg_id=msg_id, output_path=output_path
+        )
+
+    async def msg_share_workspace(
+        self,
+        *,
+        folder_path: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        sync_mode: str = "best_effort",
+        include_magic_seed: bool = True,
+    ) -> dict[str, Any]:
+        """Share workspace via daemon IPC."""
+        return await self.ipc_client.msg_share_workspace(
+            folder_path=folder_path,
+            recipient=recipient,
+            room_id=room_id,
+            sync_mode=sync_mode,
+            include_magic_seed=include_magic_seed,
+        )
+
+    async def msg_accept_invite(self, *, msg_id: str) -> dict[str, Any]:
+        """Accept workspace invite via daemon IPC."""
+        return await self.ipc_client.msg_accept_invite(msg_id=msg_id)
+
+    async def msg_publish_file_update(
+        self,
+        *,
+        workspace_id: str,
+        folder_root: str,
+        relative_path: str,
+        change_type: str = "modified",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Publish live file update via daemon IPC."""
+        return await self.ipc_client.msg_publish_file_update(
+            workspace_id=workspace_id,
+            folder_root=folder_root,
+            relative_path=relative_path,
+            change_type=change_type,
+            recipient=recipient,
+            room_id=room_id,
+        )
+
+    async def msg_list_messages(
+        self, *, room_id: Optional[str] = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """List messages via daemon IPC."""
+        res = await self.ipc_client.msg_list_messages(room_id=room_id, limit=limit)
+        items = res.get("messages", []) if isinstance(res, dict) else res
+        return list(items) if isinstance(items, list) else []
+
+    async def msg_mark_read(self, *, room_id: str) -> dict[str, Any]:
+        """Mark room read via daemon IPC."""
+        return await self.ipc_client.msg_mark_read(room_id=room_id)
+
+    async def msg_sync_offline(self) -> dict[str, Any]:
+        """Sync offline/relays via daemon IPC."""
+        return await self.ipc_client.msg_sync_offline()
+
+    async def msg_get_relay_status(self) -> dict[str, Any]:
+        """Get relay status via daemon IPC."""
+        return await self.ipc_client.msg_get_relay_status()
+
+    async def msg_configure_relay(
+        self,
+        *,
+        enable_secure_relay: Optional[bool] = None,
+        relay_urls: Optional[list[str]] = None,
+        auth_token: Optional[str] = None,
+        secure_relay_only: Optional[bool] = None,
+        trusted_relay_peers: Optional[list[str]] = None,
+        enable_dht_offline_inbox: Optional[bool] = None,
+        offline_store_backend: Optional[str] = None,
+        offline_ttl_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Configure relay via daemon IPC."""
+        return await self.ipc_client.msg_configure_relay(
+            enable_secure_relay=enable_secure_relay,
+            relay_urls=relay_urls,
+            auth_token=auth_token,
+            secure_relay_only=secure_relay_only,
+            trusted_relay_peers=trusted_relay_peers,
+            enable_dht_offline_inbox=enable_dht_offline_inbox,
+            offline_store_backend=offline_store_backend,
+            offline_ttl_seconds=offline_ttl_seconds,
         )
 
     async def start_media_stream(

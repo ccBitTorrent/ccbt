@@ -44,18 +44,23 @@ def strategy_flag(config: Any, name: str) -> bool:
 
 async def race_first_success(
     candidates: dict[str, Awaitable[T]],
+    *,
+    cleanup_loser: Optional[Any] = None,
 ) -> tuple[str, T]:
     """Race awaitables; return the first success, cancelling the losers.
 
     Failures are tolerated until every candidate has failed, in which case
     the first failure is raised. Loser results that arrive anyway are
-    consumed so no task exception goes unretrieved.
+    consumed so no task exception goes unretrieved, and ``cleanup_loser(name, value)``
+    is invoked on any loser that resolved to a value before cancellation.
     """
     tasks = {name: asyncio.ensure_future(coro) for name, coro in candidates.items()}
     if not tasks:
         msg = "race_first_success requires at least one candidate"
         raise ValueError(msg)
+    task_names = {task: name for name, task in tasks.items()}
     first_error: Optional[BaseException] = None
+    winner_task: Optional[asyncio.Future[T]] = None
     try:
         pending = set(tasks.values())
         while pending:
@@ -68,13 +73,27 @@ async def race_first_success(
                 if task.cancelled():
                     continue
                 exc = task.exception()
-                if exc is None:
+                if exc is None and winner_task is None:
+                    winner_task = task
                     for other in pending:
                         other.cancel()
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
+                    if callable(cleanup_loser):
+                        for other_task, other_name in task_names.items():
+                            if other_task is winner_task or other_task.cancelled():
+                                continue
+                            if other_task.done() and other_task.exception() is None:
+                                try:
+                                    maybe_coro = cleanup_loser(
+                                        other_name, other_task.result()
+                                    )
+                                    if asyncio.iscoroutine(maybe_coro):
+                                        await maybe_coro
+                                except Exception:
+                                    pass
                     return name, task.result()
-                if first_error is None:
+                if exc is not None and first_error is None:
                     first_error = exc
         if first_error is not None:
             raise first_error
@@ -142,41 +161,80 @@ class DuplicateBudget:
     """Rolling budget for redundant (duplicate) block bytes.
 
     Duplication is only allowed while redundant bytes stay at or below
-    ``max_fraction`` of useful downloaded bytes over the observed window.
+    ``max_fraction`` of total observed bytes over a sliding ``window_s``
+    window (when ``window_s > 0``), with an optional ``min_denominator_bytes``
+    floor so cold-start swarms can still duplicate their first straggler block.
     """
 
-    def __init__(self, max_fraction: float = 0.10) -> None:
+    def __init__(
+        self,
+        max_fraction: float = 0.10,
+        *,
+        window_s: float = 0.0,
+        min_denominator_bytes: int = 0,
+    ) -> None:
         """Cap redundant bytes at max_fraction of total bytes."""
         self.max_fraction = max(0.0, min(1.0, float(max_fraction)))
+        self.window_s = max(0.0, float(window_s))
+        self.min_denominator_bytes = max(0, int(min_denominator_bytes))
         self.useful_bytes = 0
         self.duplicate_bytes = 0
+        self._events: deque[tuple[float, int, int]] = deque()
 
-    def record_useful(self, nbytes: int) -> None:
+    def _prune(self, now: Optional[float] = None) -> None:
+        if self.window_s <= 0 or not self._events:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self.window_s
+        while self._events and self._events[0][0] < cutoff:
+            _t, u, d = self._events.popleft()
+            self.useful_bytes = max(0, self.useful_bytes - u)
+            self.duplicate_bytes = max(0, self.duplicate_bytes - d)
+
+    def record_useful(self, nbytes: int, *, now: Optional[float] = None) -> None:
         """Record useful first-arrival bytes."""
         if nbytes > 0:
-            self.useful_bytes += int(nbytes)
+            n = int(nbytes)
+            self._prune(now)
+            self.useful_bytes += n
+            if self.window_s > 0:
+                ts = time.monotonic() if now is None else float(now)
+                self._events.append((ts, n, 0))
 
-    def record_duplicate(self, nbytes: int) -> None:
+    def record_duplicate(self, nbytes: int, *, now: Optional[float] = None) -> None:
         """Record redundant duplicate bytes."""
         if nbytes > 0:
-            self.duplicate_bytes += int(nbytes)
+            n = int(nbytes)
+            self._prune(now)
+            self.duplicate_bytes += n
+            if self.window_s > 0:
+                ts = time.monotonic() if now is None else float(now)
+                self._events.append((ts, 0, n))
 
     @property
     def wasted_fraction(self) -> float:
-        """Fraction of total bytes that were redundant."""
+        """Fraction of total bytes in the active window that were redundant."""
+        self._prune()
         total = self.useful_bytes + self.duplicate_bytes
         return (self.duplicate_bytes / total) if total > 0 else 0.0
 
-    def allows(self, next_bytes: int = 0) -> bool:
+    def allows(
+        self,
+        next_bytes: int = 0,
+        *,
+        in_flight_duplicate_bytes: int = 0,
+        now: Optional[float] = None,
+    ) -> bool:
         """True if sending another duplicate keeps us within budget."""
         if self.max_fraction <= 0:
             return False
-        total = self.useful_bytes + self.duplicate_bytes + max(0, int(next_bytes))
-        if total <= 0:
+        self._prune(now)
+        pending = max(0, int(next_bytes)) + max(0, int(in_flight_duplicate_bytes))
+        raw_total = self.useful_bytes + self.duplicate_bytes + pending
+        denom = max(raw_total, self.min_denominator_bytes)
+        if denom <= 0:
             return True
-        return (
-            self.duplicate_bytes + max(0, int(next_bytes))
-        ) / total <= self.max_fraction + 1e-9
+        return (self.duplicate_bytes + pending) / denom <= self.max_fraction + 1e-9
 
 
 def adaptive_request_timeout(
