@@ -65,6 +65,11 @@ class XetDeduplication:
         # Lazily bound to the running loop — Python 3.9 locks capture the loop at
         # construction, which breaks under pytest-asyncio's per-test loops.
         self._db_lock: Optional[asyncio.Lock] = None
+        # Buffer `last_accessed` timestamps in memory so chunk reads do not
+        # execute a synchronous SQLite UPDATE + fsync on every read.
+        self._pending_access_updates: dict[bytes, float] = {}
+        self._last_access_flush: float = time.monotonic()
+        self._access_flush_interval_s: float = 30.0
 
     def _get_db_lock(self) -> asyncio.Lock:
         """Return an ``asyncio.Lock`` bound to the current running loop."""
@@ -109,6 +114,8 @@ class XetDeduplication:
                     timeout=5.0,
                     check_same_thread=False,
                 )
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
                 break
             except sqlite3.OperationalError as e:
                 if "locked" in str(e).lower() or "database is locked" in str(e).lower():
@@ -240,6 +247,31 @@ class XetDeduplication:
 
         return db
 
+    def _flush_access_updates_sync(self, *, force: bool = False) -> None:
+        """Persist buffered ``last_accessed`` timestamps in one transaction."""
+        if self.db is None or not self._pending_access_updates:
+            return
+        now_mono = time.monotonic()
+        if (
+            not force
+            and len(self._pending_access_updates) < 256
+            and (now_mono - self._last_access_flush) < self._access_flush_interval_s
+        ):
+            return
+        updates = [(ts, h) for h, ts in self._pending_access_updates.items()]
+        self._pending_access_updates.clear()
+        self._last_access_flush = now_mono
+        with self.db:
+            self.db.executemany(
+                "UPDATE chunks SET last_accessed = ? WHERE hash = ?",
+                updates,
+            )
+
+    def _record_access_sync(self, chunk_hash: bytes) -> None:
+        """Record a chunk access without forcing an immediate fsync commit."""
+        self._pending_access_updates[chunk_hash] = time.time()
+        self._flush_access_updates_sync(force=False)
+
     def _check_chunk_exists_sync(self, chunk_hash: bytes) -> Optional[Path]:
         """Synchronous DB read for chunk existence (run in thread)."""
         if self.db is None:
@@ -250,9 +282,11 @@ class XetDeduplication:
         )
         row = cursor.fetchone()
         if row:
+            now = time.time()
+            self._pending_access_updates.pop(chunk_hash, None)
             self.db.execute(
                 "UPDATE chunks SET last_accessed = ? WHERE hash = ?",
-                (time.time(), chunk_hash),
+                (now, chunk_hash),
             )
             self.db.commit()
             return Path(row[0])
@@ -430,11 +464,7 @@ class XetDeduplication:
         if not XetHasher.verify_chunk_hash(data, chunk_hash):
             self._quarantine_chunk_sync(chunk_hash, storage_file)
             return None
-        self.db.execute(
-            "UPDATE chunks SET last_accessed = ? WHERE hash = ?",
-            (time.time(), chunk_hash),
-        )
-        self.db.commit()
+        self._record_access_sync(chunk_hash)
         return data
 
     async def get_chunk_data(self, chunk_hash: bytes) -> Optional[bytes]:
@@ -460,22 +490,36 @@ class XetDeduplication:
         pairs: list[tuple[bytes, int]] = []
         offset = 0
         refs: list[tuple[bytes, int, int]] = []
+        new_chunk_rows: list[tuple[bytes, int, str, float, float]] = []
+        dup_chunk_hashes: list[tuple[float, bytes]] = []
+        seen_in_batch: set[bytes] = set()
+        pid = os.getpid()
+
         for chunk_data in chunker.chunk_file(str(disk_path)):
             chunk_hash = XetHasher.compute_chunk_hash(chunk_data)
             pairs.append((chunk_hash, len(chunk_data)))
             refs.append((chunk_hash, offset, len(chunk_data)))
             offset += len(chunk_data)
+            now = time.time()
+            if chunk_hash in seen_in_batch:
+                dup_chunk_hashes.append((now, chunk_hash))
+                continue
             existing = self.db.execute(
                 "SELECT 1 FROM chunks WHERE hash = ?", (chunk_hash,)
             ).fetchone()
             if existing:
-                self.db.execute(
-                    "UPDATE chunks SET ref_count = ref_count + 1, last_accessed = ? WHERE hash = ?",
-                    (time.time(), chunk_hash),
-                )
+                dup_chunk_hashes.append((now, chunk_hash))
             else:
-                # _store_new_chunk_sync commits; keep its atomic write.
-                self._store_new_chunk_sync(chunk_hash, chunk_data)
+                storage_file = self.chunk_store_path / chunk_hash.hex()
+                if not storage_file.exists():
+                    tmp_file = self.chunk_store_path / f".{chunk_hash.hex()}.tmp-{pid}"
+                    tmp_file.write_bytes(chunk_data)
+                    os.replace(tmp_file, storage_file)
+                new_chunk_rows.append(
+                    (chunk_hash, len(chunk_data), str(storage_file), now, now)
+                )
+            seen_in_batch.add(chunk_hash)
+
         file_hash = XetHasher.compute_file_hash(pairs)
         metadata = XetFileMetadata(
             file_path=file_key,
@@ -484,7 +528,19 @@ class XetDeduplication:
             total_size=offset,
         )
         current_time = time.time()
-        with self.db:  # single transaction for refs + metadata
+        with self.db:  # single transaction for chunks + refs + metadata
+            if new_chunk_rows:
+                self.db.executemany(
+                    """INSERT OR IGNORE INTO chunks
+                       (hash, size, storage_path, created_at, last_accessed)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    new_chunk_rows,
+                )
+            if dup_chunk_hashes:
+                self.db.executemany(
+                    "UPDATE chunks SET ref_count = ref_count + 1, last_accessed = ? WHERE hash = ?",
+                    dup_chunk_hashes,
+                )
             self.db.execute("DELETE FROM file_chunks WHERE file_path = ?", (file_key,))
             self.db.executemany(
                 """INSERT INTO file_chunks
@@ -1096,13 +1152,17 @@ class XetDeduplication:
         )
         row = cursor.fetchone()
         if row:
+            last_accessed = max(
+                float(row[5]),
+                self._pending_access_updates.get(chunk_hash, 0.0),
+            )
             return {
                 "hash": row[0],
                 "size": row[1],
                 "storage_path": row[2],
                 "ref_count": row[3],
                 "created_at": row[4],
-                "last_accessed": row[5],
+                "last_accessed": last_accessed,
             }
         return None
 
@@ -1171,6 +1231,7 @@ class XetDeduplication:
         cutoff_time = time.time() - max_age_seconds
         if self.db is None:
             raise RuntimeError(_DB_CLOSED_MSG)
+        self._flush_access_updates_sync(force=True)
         cursor = self.db.execute(
             """SELECT hash, storage_path FROM chunks
                WHERE last_accessed < ? AND ref_count <= 1""",
@@ -1235,6 +1296,7 @@ class XetDeduplication:
         """
         if not self.db:
             return []
+        self._flush_access_updates_sync(force=True)
         cursor = self.db.execute(
             "SELECT hash, size, ref_count, created_at, last_accessed "
             "FROM chunks ORDER BY last_accessed DESC LIMIT ?",
@@ -1255,6 +1317,7 @@ class XetDeduplication:
     def close(self) -> None:
         """Close database connection (idempotent)."""
         if self.db is not None:
+            self._flush_access_updates_sync(force=True)
             self.db.close()
             self.db = None
 

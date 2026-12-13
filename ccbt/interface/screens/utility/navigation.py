@@ -41,7 +41,10 @@ except ImportError:
     class Vertical:  # type: ignore[no-redef]
         """Vertical layout widget stub."""
 
+
 from rich.panel import Panel
+
+from ccbt.interface.bindings import BINDING_SPECS
 
 
 class NavigationMenuScreen(Screen):  # type: ignore[misc]
@@ -112,7 +115,16 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
             "Protocols", "Xet Management", "Ctrl+X", key="xet_management"
         )
         menu_table.add_row(
-            "Protocols", "IPFS Management", "Ctrl+I", key="ipfs_management"
+            "Protocols", "XET Folder Sync", "Ctrl+F", key="xet_folder_sync"
+        )
+        menu_table.add_row(
+            "Protocols", "XET Share / Tonic", "Ctrl+Shift+S", key="xet_share"
+        )
+        menu_table.add_row(
+            "Protocols", "IPFS Management", "Ctrl+Y", key="ipfs_management"
+        )
+        menu_table.add_row(
+            "Protocols", "P2P Messenger & Relay", "Ctrl+G", key="messenger"
         )
         menu_table.add_row("Protocols", "SSL Config", "Ctrl+S", key="ssl_config")
         menu_table.add_row("Protocols", "Proxy Config", "Ctrl+P", key="proxy_config")
@@ -124,6 +136,41 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
         )
         menu_table.add_row("Protocols", "uTP Config", "Ctrl+U", key="utp_config")
 
+        _existing = {
+            "system_resources",
+            "performance_metrics",
+            "network_quality",
+            "historical_trends",
+            "alerts_dashboard",
+            "metrics_explorer",
+            "dht_metrics",
+            "queue_metrics",
+            "disk_io_metrics",
+            "tracker_metrics",
+            "performance_analysis",
+            "global_config",
+            "torrent_config",
+            "xet_management",
+            "xet_folder_sync",
+            "xet_share",
+            "ipfs_management",
+            "messenger",
+            "ssl_config",
+            "proxy_config",
+            "scrape_results",
+            "nat_management",
+            "utp_config",
+        }
+        for _spec in BINDING_SPECS:
+            if _spec.action not in _existing and hasattr(
+                self.app, f"action_{_spec.action}"
+            ):
+                try:
+                    menu_table.add_row(
+                        _spec.category, _spec.label, _spec.key, key=_spec.action
+                    )
+                except Exception:
+                    pass
         menu_table.cursor_type = "row"
         menu_table.focus()
 
@@ -170,7 +217,10 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
                 "global_config": "global_config",
                 "torrent_config": "torrent_config",
                 "xet_management": "xet_management",
+                "xet_folder_sync": "xet_folder_sync",
+                "xet_share": "xet_share",
                 "ipfs_management": "ipfs_management",
+                "messenger": "messenger",
                 "ssl_config": "ssl_config",
                 "proxy_config": "proxy_config",
                 "scrape_results": "scrape_results",
@@ -178,7 +228,9 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
                 "utp_config": "utp_config",
             }
 
-            action_name = screen_map.get(screen_key)
+            action_name = screen_map.get(screen_key) or (
+                screen_key if hasattr(self.app, f"action_{screen_key}") else None
+            )
             if action_name:
                 # Get the dashboard app (the root app, not this screen)
                 app = self.app  # type: ignore[attr-defined]
@@ -197,4 +249,3 @@ class NavigationMenuScreen(Screen):  # type: ignore[misc]
     async def action_quit(self) -> None:  # pragma: no cover
         """Quit the application."""
         self.app.exit()  # type: ignore[attr-defined]
-

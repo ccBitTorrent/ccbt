@@ -131,7 +131,10 @@ def _peer_quality_fallback_from_torrents(
 
     if peer_rows:
         for peer in peer_rows:
-            peer_key = peer.get("peer_key") or f"{peer.get('ip', 'unknown')}:{peer.get('port', 0)}"
+            peer_key = (
+                peer.get("peer_key")
+                or f"{peer.get('ip', 'unknown')}:{peer.get('port', 0)}"
+            )
             all_peers[peer_key] = dict(peer)
             score = float(peer.get("quality_score", 0.35))
             if score >= 0.7:
@@ -144,7 +147,9 @@ def _peer_quality_fallback_from_torrents(
                 quality_tiers["poor"] += 1
 
     for torrent in torrents:
-        info_hash_hex = str(torrent.get("info_hash") or torrent.get("info_hash_hex") or "")
+        info_hash_hex = str(
+            torrent.get("info_hash") or torrent.get("info_hash_hex") or ""
+        )
         if not info_hash_hex:
             continue
         peer_count = _to_int(
@@ -182,7 +187,8 @@ def _peer_quality_fallback_from_torrents(
 
     total_peers = len(all_peers)
     average_quality = (
-        sum(float(p.get("quality_score", 0.0)) for p in all_peers.values()) / total_peers
+        sum(float(p.get("quality_score", 0.0)) for p in all_peers.values())
+        / total_peers
         if total_peers > 0
         else 0.0
     )
@@ -261,8 +267,15 @@ def _normalize_torrent_read_model(
     connected_peers = _to_int(
         raw.get("connected_peers", raw.get("num_peers", raw.get("peers", 0))),
     )
-    active_peers = _to_int(
-        raw.get("active_peers", raw.get("num_seeds", raw.get("seeds", 0))),
+    # Honest fields: active_peers is NOT seeds. Previously active_peers
+    # fell back to num_seeds, so one number silently meant two things and
+    # the Torrents "Seeds" column could actually be showing active peers.
+    active_peers = _to_int(raw.get("active_peers", 0))
+    seeds_connected = _to_int(
+        raw.get(
+            "seeds_connected",
+            raw.get("num_seeds", raw.get("seeds", raw.get("seeders_connected", 0))),
+        ),
     )
     info_hash_raw = raw.get("info_hash") or raw.get("info_hash_hex") or ""
     if isinstance(info_hash_raw, bytes):
@@ -294,15 +307,41 @@ def _normalize_torrent_read_model(
         "handshake_complete_peers": _to_int(raw.get("handshake_complete_peers", 0)),
         "extension_capable_peers": _to_int(raw.get("extension_capable_peers", 0)),
         "metadata_capable_peers": _to_int(raw.get("metadata_capable_peers", 0)),
-        "hash_verification_failures": _to_int(
-            raw.get("hash_verification_failures", 0)
-        ),
+        "hash_verification_failures": _to_int(raw.get("hash_verification_failures", 0)),
         "uptime": _to_float(raw.get("uptime", 0.0)),
         "added_time": _to_float(raw.get("added_time", 0.0)),
         "download_complete": bool(
             raw.get("download_complete", raw.get("completed", False)),
         ),
+        # Canonical split (WS2): connected vs swarm counts are distinct,
+        # and seeds are never derived from active_peers.
+        "peers_connected": connected_peers,
+        "seeds_connected": seeds_connected,
+        "peers_swarm": _to_int(
+            raw.get("peers_swarm", raw.get("leechers", connected_peers))
+        ),
+        "seeds_swarm": _to_int(
+            raw.get("seeds_swarm", raw.get("seeders", seeds_connected))
+        ),
+        "eta_seconds": _to_float(raw.get("eta_seconds", raw.get("eta", 0.0))),
+        "ratio": _to_float(raw.get("ratio", 0.0)),
+        "availability": _to_float(
+            raw.get("availability", raw.get("swarm_availability", 0.0))
+        ),
+        "queue_position": _to_int(raw.get("queue_position", -1), -1),
+        "magnet_uri": raw.get("magnet_uri"),
+        "comment": raw.get("comment"),
+        "save_path": raw.get("save_path", raw.get("output_dir")),
     }
+    # Derive ETA/ratio when daemon did not supply them.
+    if (
+        not normalized["eta_seconds"]
+        and normalized["left"] > 0
+        and normalized["download_rate"] > 0
+    ):
+        normalized["eta_seconds"] = normalized["left"] / normalized["download_rate"]
+    if not normalized["ratio"] and normalized["downloaded"] > 0:
+        normalized["ratio"] = normalized["uploaded"] / normalized["downloaded"]
     return normalized
 
 
@@ -319,7 +358,9 @@ def _normalize_global_stats_read_model(
     normalized = dict(raw)
     normalized.update(
         {
-            "num_torrents": _to_int(raw.get("num_torrents", raw.get("total_torrents", 0))),
+            "num_torrents": _to_int(
+                raw.get("num_torrents", raw.get("total_torrents", 0))
+            ),
             "num_active": _to_int(raw.get("num_active", 0)),
             "num_paused": _to_int(raw.get("num_paused", 0)),
             "num_seeding": _to_int(raw.get("num_seeding", 0)),
@@ -329,7 +370,9 @@ def _normalize_global_stats_read_model(
             "total_downloaded": _to_int(raw.get("total_downloaded", 0)),
             "total_uploaded": _to_int(raw.get("total_uploaded", 0)),
             "total_left": _to_int(raw.get("total_left", 0)),
-            "connected_peers": _to_int(raw.get("connected_peers", raw.get("total_peers", 0))),
+            "connected_peers": _to_int(
+                raw.get("connected_peers", raw.get("total_peers", 0))
+            ),
             "uptime": _to_float(raw.get("uptime", 0.0)),
         },
     )
@@ -349,7 +392,9 @@ def _normalize_xet_folder_read_model(raw: dict[str, Any]) -> dict[str, Any]:
             "folder_key": raw.get("folder_key", normalized.get("folder_key")),
             "folder_path": raw.get("folder_path", normalized.get("folder_path", "")),
             "workspace_id": raw.get("workspace_id"),
-            "sync_mode": raw.get("sync_mode", normalized.get("sync_mode", "best_effort")),
+            "sync_mode": raw.get(
+                "sync_mode", normalized.get("sync_mode", "best_effort")
+            ),
             "bootstrap_pending": bool(raw.get("bootstrap_pending", False)),
             "metadata_source": raw.get("metadata_source"),
             "started": bool(raw.get("started", False)),
@@ -365,7 +410,9 @@ def _normalize_xet_folder_read_model(raw: dict[str, Any]) -> dict[str, Any]:
             "sync_progress": _to_float(
                 normalized.get("sync_progress", raw.get("sync_progress", 0.0))
             ),
-            "is_syncing": bool(normalized.get("is_syncing", raw.get("is_syncing", False))),
+            "is_syncing": bool(
+                normalized.get("is_syncing", raw.get("is_syncing", False))
+            ),
             "current_git_ref": normalized.get(
                 "current_git_ref",
                 raw.get("git_ref"),
@@ -415,7 +462,9 @@ def _build_aggressive_discovery_status(
     query_interval = _to_float(
         getattr(
             discovery_config,
-            "aggressive_discovery_interval_popular" if is_popular else "aggressive_discovery_interval_active",
+            "aggressive_discovery_interval_popular"
+            if is_popular
+            else "aggressive_discovery_interval_active",
             60.0,
         ),
         60.0,
@@ -488,6 +537,36 @@ class DataProvider(ABC):
     @abstractmethod
     async def get_xet_discovery_status(self) -> dict[str, Any]:
         """Get shared XET discovery backend status."""
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get live IPFS runtime status snapshot."""
+        return {}
+
+    async def list_ipfs_content(self) -> list[dict[str, Any]]:
+        """List tracked IPFS content entries."""
+        return []
+
+    async def list_ipfs_peers(self) -> list[dict[str, Any]]:
+        """List connected IPFS swarm peers."""
+        return []
+
+    async def get_messenger_status(self) -> dict[str, Any]:
+        """Get live P2P messenger, relay, and XET magic status."""
+        return {}
+
+    async def list_messenger_contacts(self) -> list[dict[str, Any]]:
+        """List verified Ed25519 messenger contacts."""
+        return []
+
+    async def list_messenger_rooms(self) -> list[dict[str, Any]]:
+        """List messenger 1:1 and workspace rooms."""
+        return []
+
+    async def list_messenger_messages(
+        self, room_id: Optional[str] = None, limit: int = 80
+    ) -> list[dict[str, Any]]:
+        """List decrypted messages for a room."""
+        return []
 
     @abstractmethod
     async def get_torrent_peers(self, info_hash_hex: str) -> list[dict[str, Any]]:
@@ -585,7 +664,7 @@ class DataProvider(ABC):
     @abstractmethod
     async def get_peer_quality_distribution(self) -> dict[str, Any]:
         """Get aggregated peer quality distribution across all torrents.
-        
+
         Returns:
             Dictionary with:
             - total_peers: Total number of unique peers across all torrents
@@ -598,7 +677,7 @@ class DataProvider(ABC):
     @abstractmethod
     async def get_global_kpis(self) -> dict[str, Any]:
         """Get global Key Performance Indicators (KPIs) across all torrents.
-        
+
         Returns:
             Dictionary with global KPIs including:
             - total_peers: Total number of unique peers
@@ -687,20 +766,22 @@ class DataProvider(ABC):
         history_seconds: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Get swarm health samples for global or per-torrent views.
-        
+
         Args:
             info_hash_hex: Optional torrent info hash for per-torrent view
             limit: Maximum number of torrents to return
             include_history: If True, include historical samples and pattern metadata
             history_seconds: Optional history window (defaults to 120s when not provided)
-            
+
         Returns:
             List of swarm health samples with optional history and glyph metadata
         """
         import itertools
 
         limit = max(1, limit)
-        history_window = history_seconds if history_seconds and history_seconds > 0 else 120
+        history_window = (
+            history_seconds if history_seconds and history_seconds > 0 else 120
+        )
         history_window = max(30, history_window)
         if info_hash_hex:
             metrics = await self.get_per_torrent_performance(info_hash_hex)
@@ -718,9 +799,13 @@ class DataProvider(ABC):
             }
             if include_history:
                 # Try to get historical samples from matrix endpoint
-                if hasattr(self, "_client") and hasattr(self._client, "get_swarm_health_matrix"):
+                if hasattr(self, "_client") and hasattr(
+                    self._client, "get_swarm_health_matrix"
+                ):
                     try:
-                        matrix = await self._client.get_swarm_health_matrix(limit=limit, seconds=history_window)
+                        matrix = await self._client.get_swarm_health_matrix(
+                            limit=limit, seconds=history_window
+                        )
                         torrent_samples = [
                             s for s in matrix.samples if s.info_hash == info_hash_hex
                         ]
@@ -755,9 +840,15 @@ class DataProvider(ABC):
             return [sample]
 
         # Global view - try matrix endpoint first
-        if include_history and hasattr(self, "_client") and hasattr(self._client, "get_swarm_health_matrix"):
+        if (
+            include_history
+            and hasattr(self, "_client")
+            and hasattr(self._client, "get_swarm_health_matrix")
+        ):
             try:
-                matrix = await self._client.get_swarm_health_matrix(limit=limit, seconds=history_window)
+                matrix = await self._client.get_swarm_health_matrix(
+                    limit=limit, seconds=history_window
+                )
                 grouped_samples: dict[str, list[Any]] = {}
                 for sample in matrix.samples:
                     grouped_samples.setdefault(sample.info_hash, []).append(sample)
@@ -768,7 +859,9 @@ class DataProvider(ABC):
                     reverse=True,
                 )
                 samples: list[dict[str, Any]] = []
-                for info_hash, torrent_samples in itertools.islice(sorted_groups, limit):
+                for info_hash, torrent_samples in itertools.islice(
+                    sorted_groups, limit
+                ):
                     if not torrent_samples:
                         continue
                     torrent_samples.sort(key=lambda s: s.timestamp)
@@ -812,7 +905,10 @@ class DataProvider(ABC):
                 if samples:
                     return samples
             except Exception as e:
-                logger.debug("Error fetching swarm health matrix, falling back to individual queries: %s", e)
+                logger.debug(
+                    "Error fetching swarm health matrix, falling back to individual queries: %s",
+                    e,
+                )
 
         # Fallback to individual queries
         torrents = await self.list_torrents()
@@ -856,16 +952,21 @@ class DataProvider(ABC):
 
 class DaemonDataProvider(DataProvider):
     """Data provider for daemon IPC connection.
-    
+
     CRITICAL: This is the ONLY way the interface should access the daemon.
     All daemon access MUST go through:
     1. IPC client (_client) for read operations
     2. Executor (_executor) for command execution
-    
+
     Never access daemon session internals directly.
     """
 
-    def __init__(self, ipc_client: IPCClient, executor: Optional[Any] = None, adapter: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        ipc_client: IPCClient,
+        executor: Optional[Any] = None,
+        adapter: Optional[Any] = None,
+    ) -> None:
         """Initialize daemon data provider.
 
         Args:
@@ -886,7 +987,7 @@ class DaemonDataProvider(DataProvider):
 
     def get_adapter(self) -> Optional[Any]:
         """Get the DaemonInterfaceAdapter instance for widget registration.
-        
+
         Returns:
             DaemonInterfaceAdapter instance or None if not available
         """
@@ -1032,14 +1133,16 @@ class DaemonDataProvider(DataProvider):
             event_type_name = event_type.upper()
             if event_type_name in EventType.__members__:
                 return EventType[event_type_name]
-        logger.debug("Unknown event type encountered in cache invalidation: %s", event_type)
+        logger.debug(
+            "Unknown event type encountered in cache invalidation: %s", event_type
+        )
         return None
 
     def invalidate_on_event(
         self, event_type: Union[EventType, str], info_hash: Optional[str] = None
     ) -> None:
         """Invalidate cache based on event type.
-        
+
         Args:
             event_type: Event type (e.g., "PROGRESS_UPDATED", "PIECE_COMPLETED")
             info_hash: Optional torrent info hash for targeted invalidation
@@ -1054,9 +1157,15 @@ class DaemonDataProvider(DataProvider):
             self.invalidate_cache("global_stats")  # Contains average progress
             self.invalidate_cache("swarm_health")  # May contain progress data
             if info_hash:
-                self.invalidate_cache(f"torrent_status_{info_hash}")  # Contains progress
-                self.invalidate_cache(f"per_torrent_performance_{info_hash}")  # Contains progress
-                self.invalidate_cache(f"piece_health_{info_hash}")  # May be affected by progress
+                self.invalidate_cache(
+                    f"torrent_status_{info_hash}"
+                )  # Contains progress
+                self.invalidate_cache(
+                    f"per_torrent_performance_{info_hash}"
+                )  # Contains progress
+                self.invalidate_cache(
+                    f"piece_health_{info_hash}"
+                )  # May be affected by progress
         elif normalized_event_type == EventType.GLOBAL_STATS_UPDATED:
             # Global stats updated - invalidate global stats and swarm health
             self.invalidate_cache("global_stats")
@@ -1073,7 +1182,9 @@ class DaemonDataProvider(DataProvider):
             # All piece events - invalidate piece-related caches
             if info_hash:
                 self.invalidate_cache(f"piece_health_{info_hash}")
-                self.invalidate_cache(f"per_torrent_performance_{info_hash}")  # Contains piece counts
+                self.invalidate_cache(
+                    f"per_torrent_performance_{info_hash}"
+                )  # Contains piece counts
                 # PIECE_COMPLETED also affects torrent status (piece counts)
                 if normalized_event_type == EventType.PIECE_COMPLETED:
                     self.invalidate_cache(f"torrent_status_{info_hash}")
@@ -1130,6 +1241,16 @@ class DaemonDataProvider(DataProvider):
                 self.invalidate_cache(f"xet_folder_status_{info_hash}")
             self.invalidate_cache("global_stats")
         elif normalized_event_type in (
+            EventType.IPFS_CONTENT_ADDED,
+            EventType.IPFS_CONTENT_RETRIEVED,
+            EventType.IPFS_CONTENT_PINNED,
+            EventType.IPFS_CONTENT_UNPINNED,
+            EventType.IPFS_PEER_DISCOVERED,
+        ):
+            self.invalidate_cache("ipfs_status")
+            self.invalidate_cache("ipfs_content")
+            self.invalidate_cache("ipfs_peers")
+        elif normalized_event_type in (
             EventType.MEDIA_STREAM_STARTED,
             EventType.MEDIA_STREAM_BUFFERING,
             EventType.MEDIA_STREAM_READY,
@@ -1147,6 +1268,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_global_stats(self) -> dict[str, Any]:
         """Get global statistics from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             stats_response = await self._client.get_global_stats()
             stats = dict(stats_response.stats or {})
@@ -1162,10 +1284,12 @@ class DaemonDataProvider(DataProvider):
                 },
             )
             return _normalize_global_stats_read_model(stats)
+
         return await self._get_cached("global_stats", _fetch)
 
     async def get_ui_snapshot(self) -> dict[str, Any]:
         """Get dashboard first-paint snapshot (global stats, torrents, services, rate samples, peers) from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             response = await self._client.get_ui_snapshot()
             out = response.model_dump()
@@ -1180,6 +1304,7 @@ class DaemonDataProvider(DataProvider):
                     _normalize_torrent_read_model(t) for t in out["torrents"]
                 ]
             return out
+
         return await self._get_cached("ui_snapshot", _fetch, ttl=0.5)
 
     async def get_torrent_status(self, info_hash_hex: str) -> Optional[dict[str, Any]]:
@@ -1202,7 +1327,9 @@ class DaemonDataProvider(DataProvider):
 
         async def _fetch() -> dict[str, Any]:
             try:
-                response = await self._client.get_aggressive_discovery_status(info_hash_hex)
+                response = await self._client.get_aggressive_discovery_status(
+                    info_hash_hex
+                )
                 return response.model_dump()
             except Exception as e:
                 logger.debug("Error getting aggressive discovery status: %s", e)
@@ -1212,36 +1339,63 @@ class DaemonDataProvider(DataProvider):
 
     async def list_torrents(self) -> list[dict[str, Any]]:
         """List all torrents from daemon."""
+
         async def _fetch() -> list[dict[str, Any]]:
-            logger.debug("DaemonDataProvider.list_torrents: Fetching torrent list from IPC client...")
+            logger.debug(
+                "DaemonDataProvider.list_torrents: Fetching torrent list from IPC client..."
+            )
             try:
                 torrent_list = await self._client.list_torrents()
-                logger.debug("DaemonDataProvider.list_torrents: Received %d torrent(s) from IPC client", len(torrent_list) if torrent_list else 0)
+                logger.debug(
+                    "DaemonDataProvider.list_torrents: Received %d torrent(s) from IPC client",
+                    len(torrent_list) if torrent_list else 0,
+                )
                 result = [
-                    _normalize_torrent_read_model(t.model_dump())
-                    for t in torrent_list
+                    _normalize_torrent_read_model(t.model_dump()) for t in torrent_list
                 ]
-                logger.debug("DaemonDataProvider.list_torrents: Converted to %d dict(s)", len(result))
+                logger.debug(
+                    "DaemonDataProvider.list_torrents: Converted to %d dict(s)",
+                    len(result),
+                )
                 return result
             except Exception as e:
-                logger.error("DaemonDataProvider.list_torrents: Error fetching torrent list from IPC client: %s", e, exc_info=True)
+                logger.error(
+                    "DaemonDataProvider.list_torrents: Error fetching torrent list from IPC client: %s",
+                    e,
+                    exc_info=True,
+                )
                 raise
+
         try:
-            result = await self._get_cached("torrent_list", _fetch, ttl=0.5)  # Increased from 0.2s to 0.5s for better balance
-            logger.debug("DaemonDataProvider.list_torrents: Returning %d torrent(s) (from cache or fresh fetch)", len(result) if result else 0)
+            result = await self._get_cached(
+                "torrent_list", _fetch, ttl=0.5
+            )  # Increased from 0.2s to 0.5s for better balance
+            logger.debug(
+                "DaemonDataProvider.list_torrents: Returning %d torrent(s) (from cache or fresh fetch)",
+                len(result) if result else 0,
+            )
             return result
         except Exception as e:
-            logger.error("DaemonDataProvider.list_torrents: Error in list_torrents: %s", e, exc_info=True)
+            logger.error(
+                "DaemonDataProvider.list_torrents: Error in list_torrents: %s",
+                e,
+                exc_info=True,
+            )
             raise
 
     async def list_xet_folders(self) -> list[dict[str, Any]]:
         """List active XET workspaces from the daemon runtime."""
+
         async def _fetch() -> list[dict[str, Any]]:
             result = await self.execute_command("xet.list_xet_folders")
             if hasattr(result, "success"):
                 if not result.success:
                     return []
-                folders = result.data.get("folders", []) if isinstance(result.data, dict) else []
+                folders = (
+                    result.data.get("folders", [])
+                    if isinstance(result.data, dict)
+                    else []
+                )
             else:
                 success, _message, data = result
                 if not success:
@@ -1267,7 +1421,9 @@ class DaemonDataProvider(DataProvider):
             if hasattr(result, "success"):
                 if not result.success:
                     return None
-                payload = result.data.get("status") if isinstance(result.data, dict) else None
+                payload = (
+                    result.data.get("status") if isinstance(result.data, dict) else None
+                )
             else:
                 success, _message, data = result
                 if not success:
@@ -1283,6 +1439,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_xet_discovery_status(self) -> dict[str, Any]:
         """Get shared XET discovery backend status from daemon runtime."""
+
         async def _fetch() -> dict[str, Any]:
             result = await self.execute_command("xet.get_xet_discovery_status")
             if hasattr(result, "success"):
@@ -1301,6 +1458,119 @@ class DaemonDataProvider(DataProvider):
             return payload if isinstance(payload, dict) else {}
 
         return await self._get_cached("xet_discovery_status", _fetch, ttl=0.5)
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get live IPFS runtime status from daemon."""
+
+        async def _fetch() -> dict[str, Any]:
+            result = await self.execute_command("ipfs.status")
+            if hasattr(result, "success"):
+                return (
+                    dict(result.data)
+                    if result.success and isinstance(result.data, dict)
+                    else {}
+                )
+            success, _msg, data = result
+            return dict(data) if success and isinstance(data, dict) else {}
+
+        return await self._get_cached("ipfs_status", _fetch, ttl=0.5)
+
+    async def list_ipfs_content(self) -> list[dict[str, Any]]:
+        """List IPFS content items from daemon."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            result = await self.execute_command("ipfs.list_content")
+            payload = (
+                result.data if hasattr(result, "success") and result.success else None
+            )
+            if isinstance(payload, dict):
+                items = payload.get("content", [])
+                return list(items) if isinstance(items, list) else []
+            return []
+
+        return await self._get_cached("ipfs_content", _fetch, ttl=0.5)
+
+    async def list_ipfs_peers(self) -> list[dict[str, Any]]:
+        """List connected IPFS swarm peers from daemon."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            result = await self.execute_command("ipfs.list_peers")
+            payload = (
+                result.data if hasattr(result, "success") and result.success else None
+            )
+            if isinstance(payload, dict):
+                peers = payload.get("peers", [])
+                return list(peers) if isinstance(peers, list) else []
+            return []
+
+        return await self._get_cached("ipfs_peers", _fetch, ttl=0.5)
+
+    async def get_messenger_status(self) -> dict[str, Any]:
+        """Get live P2P messenger status from daemon."""
+
+        async def _fetch() -> dict[str, Any]:
+            result = await self.execute_command("msg.status")
+            if hasattr(result, "success"):
+                return (
+                    dict(result.data)
+                    if result.success and isinstance(result.data, dict)
+                    else {}
+                )
+            success, _msg, data = result
+            return dict(data) if success and isinstance(data, dict) else {}
+
+        return await self._get_cached("messenger_status", _fetch, ttl=0.4)
+
+    async def list_messenger_contacts(self) -> list[dict[str, Any]]:
+        """List messenger contacts from daemon."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            result = await self.execute_command("msg.contact_list")
+            payload = (
+                result.data
+                if hasattr(result, "success") and result.success
+                else (result[2] if isinstance(result, tuple) and result[0] else None)
+            )
+            if isinstance(payload, dict):
+                items = payload.get("contacts", [])
+                return list(items) if isinstance(items, list) else []
+            return []
+
+        return await self._get_cached("messenger_contacts", _fetch, ttl=0.5)
+
+    async def list_messenger_rooms(self) -> list[dict[str, Any]]:
+        """List messenger rooms from daemon."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            result = await self.execute_command("msg.room_list")
+            payload = (
+                result.data
+                if hasattr(result, "success") and result.success
+                else (result[2] if isinstance(result, tuple) and result[0] else None)
+            )
+            if isinstance(payload, dict):
+                items = payload.get("rooms", [])
+                return list(items) if isinstance(items, list) else []
+            return []
+
+        return await self._get_cached("messenger_rooms", _fetch, ttl=0.4)
+
+    async def list_messenger_messages(
+        self, room_id: Optional[str] = None, limit: int = 80
+    ) -> list[dict[str, Any]]:
+        """List messenger history from daemon."""
+        result = await self.execute_command(
+            "msg.history", room_id=room_id, limit=limit
+        )
+        payload = (
+            result.data
+            if hasattr(result, "success") and result.success
+            else (result[2] if isinstance(result, tuple) and result[0] else None)
+        )
+        if isinstance(payload, dict):
+            items = payload.get("messages", [])
+            return list(items) if isinstance(items, list) else []
+        return []
 
     async def get_torrent_peers(self, info_hash_hex: str) -> list[dict[str, Any]]:
         """Get peers for a torrent from daemon."""
@@ -1328,6 +1598,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_torrent_files(self, info_hash_hex: str) -> list[dict[str, Any]]:
         """Get files for a torrent from daemon."""
+
         async def _fetch() -> list[dict[str, Any]]:
             try:
                 file_list = await self._client.get_torrent_files(info_hash_hex)
@@ -1362,7 +1633,9 @@ class DaemonDataProvider(DataProvider):
 
         async def _fetch() -> Optional[dict[str, Any]]:
             try:
-                status = await self._client.get_media_stream_status(info_hash=info_hash_hex)
+                status = await self._client.get_media_stream_status(
+                    info_hash=info_hash_hex
+                )
                 return status.model_dump() if status is not None else None
             except Exception as e:
                 logger.debug("Error getting media stream status: %s", e)
@@ -1377,6 +1650,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_torrent_trackers(self, info_hash_hex: str) -> list[dict[str, Any]]:
         """Get trackers for a torrent from daemon."""
+
         async def _fetch() -> list[dict[str, Any]]:
             try:
                 # Use IPC client to get trackers
@@ -1407,6 +1681,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_metrics(self) -> dict[str, Any]:
         """Get metrics from daemon metrics endpoint."""
+
         async def _fetch() -> dict[str, Any]:
             try:
                 # Fetch Prometheus metrics
@@ -1422,33 +1697,53 @@ class DaemonDataProvider(DataProvider):
 
     async def get_rate_samples(self, seconds: int = 120) -> list[dict[str, Any]]:
         """Get recent upload/download rate samples from daemon."""
+
         async def _fetch() -> list[dict[str, Any]]:
             max_retries = 2  # Reduced retries for faster failure
             retry_delay = 0.5
 
             for attempt in range(max_retries):
                 try:
-                    logger.debug("DaemonDataProvider: Fetching rate samples (seconds=%d) from IPC client (attempt %d/%d)",
-                               seconds, attempt + 1, max_retries)
+                    logger.debug(
+                        "DaemonDataProvider: Fetching rate samples (seconds=%d) from IPC client (attempt %d/%d)",
+                        seconds,
+                        attempt + 1,
+                        max_retries,
+                    )
                     response = await self._client.get_rate_samples(seconds)
-                    logger.debug("DaemonDataProvider: Received RateSamplesResponse with %d samples", len(response.samples) if response.samples else 0)
+                    logger.debug(
+                        "DaemonDataProvider: Received RateSamplesResponse with %d samples",
+                        len(response.samples) if response.samples else 0,
+                    )
 
                     if not response.samples:
-                        logger.warning("DaemonDataProvider: No samples in response from IPC client")
+                        logger.warning(
+                            "DaemonDataProvider: No samples in response from IPC client"
+                        )
                         return []
 
                     # Convert RateSample objects to dicts
                     samples = [sample.model_dump() for sample in response.samples]
-                    logger.debug("DaemonDataProvider: Converted %d samples to dicts", len(samples))
+                    logger.debug(
+                        "DaemonDataProvider: Converted %d samples to dicts",
+                        len(samples),
+                    )
                     return samples
                 except asyncio.TimeoutError:
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Timeout fetching rate samples (attempt %d/%d), retrying in %.1fs...",
-                                   attempt + 1, max_retries, retry_delay)
+                        logger.debug(
+                            "DaemonDataProvider: Timeout fetching rate samples (attempt %d/%d), retrying in %.1fs...",
+                            attempt + 1,
+                            max_retries,
+                            retry_delay,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5  # Exponential backoff
                         continue
-                    logger.warning("DaemonDataProvider: Timeout fetching rate samples after %d attempts", max_retries)
+                    logger.warning(
+                        "DaemonDataProvider: Timeout fetching rate samples after %d attempts",
+                        max_retries,
+                    )
                     return []
                 except Exception as e:
                     import aiohttp
@@ -1467,12 +1762,21 @@ class DaemonDataProvider(DataProvider):
                         )
                         return []
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Error fetching rate samples (attempt %d/%d): %s, retrying...",
-                                   attempt + 1, max_retries, e)
+                        logger.debug(
+                            "DaemonDataProvider: Error fetching rate samples (attempt %d/%d): %s, retrying...",
+                            attempt + 1,
+                            max_retries,
+                            e,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5
                         continue
-                    logger.error("DaemonDataProvider: Error fetching rate samples after %d attempts: %s", max_retries, e, exc_info=True)
+                    logger.error(
+                        "DaemonDataProvider: Error fetching rate samples after %d attempts: %s",
+                        max_retries,
+                        e,
+                        exc_info=True,
+                    )
                     return []
 
             return []
@@ -1482,26 +1786,38 @@ class DaemonDataProvider(DataProvider):
 
     async def get_disk_io_metrics(self) -> dict[str, Any]:
         """Get disk I/O metrics from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             max_retries = 2
             retry_delay = 0.5
 
             for attempt in range(max_retries):
                 try:
-                    logger.debug("DaemonDataProvider: Fetching disk I/O metrics from IPC client (attempt %d/%d)",
-                               attempt + 1, max_retries)
+                    logger.debug(
+                        "DaemonDataProvider: Fetching disk I/O metrics from IPC client (attempt %d/%d)",
+                        attempt + 1,
+                        max_retries,
+                    )
                     response = await self._client.get_disk_io_metrics()
                     metrics = response.model_dump()
-                    logger.debug("DaemonDataProvider: Received disk I/O metrics: %s", metrics)
+                    logger.debug(
+                        "DaemonDataProvider: Received disk I/O metrics: %s", metrics
+                    )
                     return metrics
                 except asyncio.TimeoutError:
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Timeout fetching disk I/O metrics (attempt %d/%d), retrying...",
-                                   attempt + 1, max_retries)
+                        logger.debug(
+                            "DaemonDataProvider: Timeout fetching disk I/O metrics (attempt %d/%d), retrying...",
+                            attempt + 1,
+                            max_retries,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5
                         continue
-                    logger.warning("DaemonDataProvider: Timeout fetching disk I/O metrics after %d attempts", max_retries)
+                    logger.warning(
+                        "DaemonDataProvider: Timeout fetching disk I/O metrics after %d attempts",
+                        max_retries,
+                    )
                     return {
                         "read_throughput": 0.0,
                         "write_throughput": 0.0,
@@ -1510,12 +1826,21 @@ class DaemonDataProvider(DataProvider):
                     }
                 except Exception as e:
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Error fetching disk I/O metrics (attempt %d/%d): %s, retrying...",
-                                   attempt + 1, max_retries, e)
+                        logger.debug(
+                            "DaemonDataProvider: Error fetching disk I/O metrics (attempt %d/%d): %s, retrying...",
+                            attempt + 1,
+                            max_retries,
+                            e,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5
                         continue
-                    logger.error("DaemonDataProvider: Error fetching disk I/O metrics after %d attempts: %s", max_retries, e, exc_info=True)
+                    logger.error(
+                        "DaemonDataProvider: Error fetching disk I/O metrics after %d attempts: %s",
+                        max_retries,
+                        e,
+                        exc_info=True,
+                    )
                     return {
                         "read_throughput": 0.0,
                         "write_throughput": 0.0,
@@ -1534,38 +1859,60 @@ class DaemonDataProvider(DataProvider):
 
     async def get_network_timing_metrics(self) -> dict[str, Any]:
         """Get network timing metrics from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             max_retries = 2
             retry_delay = 0.5
 
             for attempt in range(max_retries):
                 try:
-                    logger.debug("DaemonDataProvider: Fetching network timing metrics from IPC client (attempt %d/%d)",
-                               attempt + 1, max_retries)
+                    logger.debug(
+                        "DaemonDataProvider: Fetching network timing metrics from IPC client (attempt %d/%d)",
+                        attempt + 1,
+                        max_retries,
+                    )
                     response = await self._client.get_network_timing_metrics()
                     metrics = response.model_dump()
-                    logger.debug("DaemonDataProvider: Received network timing metrics: %s", metrics)
+                    logger.debug(
+                        "DaemonDataProvider: Received network timing metrics: %s",
+                        metrics,
+                    )
                     return metrics
                 except asyncio.TimeoutError:
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Timeout fetching network timing metrics (attempt %d/%d), retrying...",
-                                   attempt + 1, max_retries)
+                        logger.debug(
+                            "DaemonDataProvider: Timeout fetching network timing metrics (attempt %d/%d), retrying...",
+                            attempt + 1,
+                            max_retries,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5
                         continue
-                    logger.warning("DaemonDataProvider: Timeout fetching network timing metrics after %d attempts", max_retries)
+                    logger.warning(
+                        "DaemonDataProvider: Timeout fetching network timing metrics after %d attempts",
+                        max_retries,
+                    )
                     return {
                         "utp_delay_ms": 0.0,
                         "network_overhead_rate": 0.0,
                     }
                 except Exception as e:
                     if attempt < max_retries - 1:
-                        logger.debug("DaemonDataProvider: Error fetching network timing metrics (attempt %d/%d): %s, retrying...",
-                                   attempt + 1, max_retries, e)
+                        logger.debug(
+                            "DaemonDataProvider: Error fetching network timing metrics (attempt %d/%d): %s, retrying...",
+                            attempt + 1,
+                            max_retries,
+                            e,
+                        )
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 1.5
                         continue
-                    logger.error("DaemonDataProvider: Error fetching network timing metrics after %d attempts: %s", max_retries, e, exc_info=True)
+                    logger.error(
+                        "DaemonDataProvider: Error fetching network timing metrics after %d attempts: %s",
+                        max_retries,
+                        e,
+                        exc_info=True,
+                    )
                     return {
                         "utp_delay_ms": 0.0,
                         "network_overhead_rate": 0.0,
@@ -1580,16 +1927,19 @@ class DaemonDataProvider(DataProvider):
 
     async def get_system_metrics(self) -> dict[str, Any]:
         """Get system metrics (CPU, memory, disk) from daemon.
-        
+
         Returns:
             Dictionary with system metrics:
             - cpu_usage: CPU usage as percentage (0-100)
             - memory_usage: Memory usage as percentage (0-100)
             - disk_usage: Disk usage as percentage (0-100)
         """
+
         async def _fetch() -> dict[str, Any]:
             try:
-                logger.debug("DaemonDataProvider: Fetching system metrics from IPC client")
+                logger.debug(
+                    "DaemonDataProvider: Fetching system metrics from IPC client"
+                )
                 # Fetch Prometheus metrics and parse for system metrics
                 prometheus_text = await self._client.get_metrics()
                 parsed_metrics = self._parse_prometheus_metrics(prometheus_text)
@@ -1604,19 +1954,34 @@ class DaemonDataProvider(DataProvider):
                 disk_usage = 0.0
 
                 # Look for CPU usage (common names: cpu_usage, cpu_usage_percent, system_cpu_usage)
-                for key in ["cpu_usage", "cpu_usage_percent", "system_cpu_usage", "cpu_percent"]:
+                for key in [
+                    "cpu_usage",
+                    "cpu_usage_percent",
+                    "system_cpu_usage",
+                    "cpu_percent",
+                ]:
                     if key in system_data:
                         cpu_usage = float(system_data[key])
                         break
 
                 # Look for memory usage (common names: memory_usage, memory_usage_percent, system_memory_usage)
-                for key in ["memory_usage", "memory_usage_percent", "system_memory_usage", "memory_percent"]:
+                for key in [
+                    "memory_usage",
+                    "memory_usage_percent",
+                    "system_memory_usage",
+                    "memory_percent",
+                ]:
                     if key in system_data:
                         memory_usage = float(system_data[key])
                         break
 
                 # Look for disk usage (common names: disk_usage, disk_usage_percent, system_disk_usage)
-                for key in ["disk_usage", "disk_usage_percent", "system_disk_usage", "disk_percent"]:
+                for key in [
+                    "disk_usage",
+                    "disk_usage_percent",
+                    "system_disk_usage",
+                    "disk_percent",
+                ]:
                     if key in system_data:
                         disk_usage = float(system_data[key])
                         break
@@ -1645,10 +2010,16 @@ class DaemonDataProvider(DataProvider):
                     "memory_usage": memory_usage,
                     "disk_usage": disk_usage,
                 }
-                logger.debug("DaemonDataProvider: Extracted system metrics: %s", metrics)
+                logger.debug(
+                    "DaemonDataProvider: Extracted system metrics: %s", metrics
+                )
                 return metrics
             except Exception as e:
-                logger.error("DaemonDataProvider: Error fetching system metrics: %s", e, exc_info=True)
+                logger.error(
+                    "DaemonDataProvider: Error fetching system metrics: %s",
+                    e,
+                    exc_info=True,
+                )
                 return {
                     "cpu_usage": 0.0,
                     "memory_usage": 0.0,
@@ -1659,6 +2030,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_peer_metrics(self) -> dict[str, Any]:
         """Get global peer metrics across all torrents."""
+
         async def _fetch() -> dict[str, Any]:
             try:
                 response = await self._client.get_peer_metrics()
@@ -1666,9 +2038,7 @@ class DaemonDataProvider(DataProvider):
                 peers = metrics.get("peers", [])
                 if isinstance(peers, list):
                     normalized_peers = [
-                        _normalize_peer_metric(peer)
-                        if isinstance(peer, dict)
-                        else peer
+                        _normalize_peer_metric(peer) if isinstance(peer, dict) else peer
                         for peer in peers
                     ]
                     metrics["peers"] = normalized_peers
@@ -1705,7 +2075,9 @@ class DaemonDataProvider(DataProvider):
                 if not info_hash_hex:
                     continue
                 try:
-                    metrics_response = await self._client.get_torrent_dht_metrics(info_hash_hex)
+                    metrics_response = await self._client.get_torrent_dht_metrics(
+                        info_hash_hex
+                    )
                 except Exception as exc:
                     logger.debug(
                         "DaemonDataProvider: Error fetching DHT metrics for %s: %s",
@@ -1721,7 +2093,9 @@ class DaemonDataProvider(DataProvider):
                 metrics["info_hash"] = info_hash_hex
                 metrics["name"] = torrent.get("name") or info_hash_hex[:12]
                 metrics["status"] = torrent.get("status", "unknown")
-                metrics["download_rate"] = float(torrent.get("download_rate", 0.0) or 0.0)
+                metrics["download_rate"] = float(
+                    torrent.get("download_rate", 0.0) or 0.0
+                )
                 metrics["upload_rate"] = float(torrent.get("upload_rate", 0.0) or 0.0)
                 metrics["progress"] = float(torrent.get("progress", 0.0) or 0.0)
 
@@ -1744,7 +2118,9 @@ class DaemonDataProvider(DataProvider):
                 key=lambda item: item.get("health_score", 0.0),
             )[: max(1, limit)]
 
-            overall_health = sum(item["health_score"] for item in summary_items) / len(summary_items)
+            overall_health = sum(item["health_score"] for item in summary_items) / len(
+                summary_items
+            )
 
             return {
                 "updated_at": time.time(),
@@ -1771,7 +2147,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_peer_quality_distribution(self) -> dict[str, Any]:
         """Aggregate peer quality distribution metrics across all torrents.
-        
+
         Returns:
             Dictionary with:
             - total_peers: Total number of unique peers across all torrents
@@ -1780,6 +2156,7 @@ class DaemonDataProvider(DataProvider):
             - top_peers: Top 10 highest quality peers with details
             - per_torrent: List of per-torrent quality summaries
         """
+
         async def _fetch() -> dict[str, Any]:
             torrents = await self.list_torrents()
             if not torrents:
@@ -1807,7 +2184,9 @@ class DaemonDataProvider(DataProvider):
                     continue
 
                 try:
-                    peer_quality_response = await self._client.get_torrent_peer_quality(info_hash_hex)
+                    peer_quality_response = await self._client.get_torrent_peer_quality(
+                        info_hash_hex
+                    )
                 except Exception as exc:
                     logger.debug(
                         "DaemonDataProvider: Error fetching peer quality for %s: %s",
@@ -1822,20 +2201,29 @@ class DaemonDataProvider(DataProvider):
                 quality_data = peer_quality_response.model_dump()
 
                 # Aggregate per-torrent summary
-                per_torrent_summaries.append({
-                    "info_hash": info_hash_hex,
-                    "name": torrent.get("name") or info_hash_hex[:12],
-                    "total_peers_ranked": quality_data.get("total_peers_ranked", 0),
-                    "average_quality_score": quality_data.get("average_quality_score", 0.0),
-                    "high_quality_peers": quality_data.get("high_quality_peers", 0),
-                    "medium_quality_peers": quality_data.get("medium_quality_peers", 0),
-                    "low_quality_peers": quality_data.get("low_quality_peers", 0),
-                })
+                per_torrent_summaries.append(
+                    {
+                        "info_hash": info_hash_hex,
+                        "name": torrent.get("name") or info_hash_hex[:12],
+                        "total_peers_ranked": quality_data.get("total_peers_ranked", 0),
+                        "average_quality_score": quality_data.get(
+                            "average_quality_score", 0.0
+                        ),
+                        "high_quality_peers": quality_data.get("high_quality_peers", 0),
+                        "medium_quality_peers": quality_data.get(
+                            "medium_quality_peers", 0
+                        ),
+                        "low_quality_peers": quality_data.get("low_quality_peers", 0),
+                    }
+                )
 
                 # Aggregate top peers (deduplicate by peer_key)
                 top_peers = quality_data.get("top_quality_peers", [])
                 for peer in top_peers:
-                    peer_key = peer.get("peer_key") or f"{peer.get('ip', 'unknown')}:{peer.get('port', 0)}"
+                    peer_key = (
+                        peer.get("peer_key")
+                        or f"{peer.get('ip', 'unknown')}:{peer.get('port', 0)}"
+                    )
                     if peer_key not in all_peers:
                         all_peers[peer_key] = peer.copy()
                         all_peers[peer_key]["torrents"] = [info_hash_hex]
@@ -1846,7 +2234,9 @@ class DaemonDataProvider(DataProvider):
                         if new_score > existing_score:
                             all_peers[peer_key].update(peer)
                         if info_hash_hex not in all_peers[peer_key].get("torrents", []):
-                            all_peers[peer_key].setdefault("torrents", []).append(info_hash_hex)
+                            all_peers[peer_key].setdefault("torrents", []).append(
+                                info_hash_hex
+                            )
 
                 # Aggregate quality scores
                 avg_score = quality_data.get("average_quality_score", 0.0)
@@ -1875,7 +2265,11 @@ class DaemonDataProvider(DataProvider):
                     quality_tiers["poor"] += 1
 
             # Calculate overall average quality
-            average_quality = total_quality_sum / total_peers_counted if total_peers_counted > 0 else 0.0
+            average_quality = (
+                total_quality_sum / total_peers_counted
+                if total_peers_counted > 0
+                else 0.0
+            )
 
             # Get top 10 peers by quality score
             top_peers_list = sorted(
@@ -1897,6 +2291,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_global_kpis(self) -> dict[str, Any]:
         """Get global Key Performance Indicators from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             try:
                 response = await self._client.get_detailed_global_metrics()
@@ -1926,6 +2321,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_per_torrent_performance(self, info_hash_hex: str) -> dict[str, Any]:
         """Get per-torrent performance metrics from daemon."""
+
         async def _fetch() -> dict[str, Any]:
             try:
                 response = await self._client.get_per_torrent_performance(info_hash_hex)
@@ -1946,10 +2342,10 @@ class DaemonDataProvider(DataProvider):
 
     def _parse_prometheus_metrics(self, prometheus_text: str) -> dict[str, Any]:
         """Parse Prometheus format metrics into structured dict.
-        
+
         Args:
             prometheus_text: Prometheus format metrics text
-            
+
         Returns:
             Dictionary with keys: global, per_torrent, system, performance
         """
@@ -2019,10 +2415,22 @@ class DaemonDataProvider(DataProvider):
                     if info_hash not in result["per_torrent"]:
                         result["per_torrent"][info_hash] = {}
                     result["per_torrent"][info_hash][metric_name] = value
-                elif any(keyword in metric_name.lower() for keyword in ["cpu", "memory", "disk", "network", "system"]):
+                elif any(
+                    keyword in metric_name.lower()
+                    for keyword in ["cpu", "memory", "disk", "network", "system"]
+                ):
                     # System metric
                     result["system"][metric_name] = value
-                elif any(keyword in metric_name.lower() for keyword in ["performance", "speed", "rate", "throughput", "latency"]):
+                elif any(
+                    keyword in metric_name.lower()
+                    for keyword in [
+                        "performance",
+                        "speed",
+                        "rate",
+                        "throughput",
+                        "latency",
+                    ]
+                ):
                     # Performance metric
                     result["performance"][metric_name] = value
                 else:
@@ -2045,7 +2453,7 @@ class DaemonDataProvider(DataProvider):
 
     async def get_piece_health(self, info_hash_hex: str) -> dict[str, Any]:
         """Aggregate piece availability, selection, and swarm health metadata.
-        
+
         Returns enhanced piece health data including:
         - Availability array and histogram
         - DHT success ratios
@@ -2056,7 +2464,11 @@ class DaemonDataProvider(DataProvider):
         async def _fetch() -> dict[str, Any]:
             availability = await self.get_torrent_piece_availability(info_hash_hex)
             try:
-                selection_metrics = await self._client.get_torrent_piece_selection_metrics(info_hash_hex)
+                selection_metrics = (
+                    await self._client.get_torrent_piece_selection_metrics(
+                        info_hash_hex
+                    )
+                )
             except Exception as exc:
                 logger.debug("Error fetching piece selection metrics: %s", exc)
                 selection_metrics = {}
@@ -2068,7 +2480,9 @@ class DaemonDataProvider(DataProvider):
                 dht_metrics = None
 
             try:
-                peer_quality = await self._client.get_torrent_peer_quality(info_hash_hex)
+                peer_quality = await self._client.get_torrent_peer_quality(
+                    info_hash_hex
+                )
             except Exception as exc:
                 logger.debug("Error fetching peer quality metrics: %s", exc)
                 peer_quality = None
@@ -2082,7 +2496,11 @@ class DaemonDataProvider(DataProvider):
                 # Look for priority fields in selection metrics
                 if isinstance(selection_metrics, dict):
                     # Common field names for prioritized pieces
-                    for key in ["prioritized_pieces", "high_priority_pieces", "next_pieces"]:
+                    for key in [
+                        "prioritized_pieces",
+                        "high_priority_pieces",
+                        "next_pieces",
+                    ]:
                         if key in selection_metrics:
                             prioritized_pieces = selection_metrics[key]
                             break
@@ -2092,7 +2510,8 @@ class DaemonDataProvider(DataProvider):
                         if availability:
                             min_availability = min(availability)
                             prioritized_pieces = [
-                                i for i, count in enumerate(availability)
+                                i
+                                for i, count in enumerate(availability)
                                 if count == min_availability and count > 0
                             ][:10]  # Limit to top 10
 
@@ -2177,7 +2596,12 @@ class DaemonDataProvider(DataProvider):
 
         # Note: For batch operations and service status, try IPC client directly
         # if executor is not available or fails
-        if command in ("torrent.batch_pause", "torrent.batch_resume", "torrent.batch_restart", "torrent.batch_remove"):
+        if command in (
+            "torrent.batch_pause",
+            "torrent.batch_resume",
+            "torrent.batch_restart",
+            "torrent.batch_remove",
+        ):
             try:
                 if command == "torrent.batch_pause":
                     info_hashes = kwargs.get("info_hashes", [])
@@ -2191,7 +2615,9 @@ class DaemonDataProvider(DataProvider):
                 if command == "torrent.batch_remove":
                     info_hashes = kwargs.get("info_hashes", [])
                     remove_data = kwargs.get("remove_data", False)
-                    return await self._client.batch_remove_torrents(info_hashes, remove_data=remove_data)
+                    return await self._client.batch_remove_torrents(
+                        info_hashes, remove_data=remove_data
+                    )
             except Exception as e:
                 logger.debug("Error executing batch command via IPC client: %s", e)
 
@@ -2203,7 +2629,9 @@ class DaemonDataProvider(DataProvider):
 
         # Fallback: use IPC client directly for read operations
         # For write operations, we should use executor
-        logger.debug("No executor available, command may not be supported via IPC client")
+        logger.debug(
+            "No executor available, command may not be supported via IPC client"
+        )
         return None
 
 
@@ -2239,9 +2667,11 @@ class LocalDataProvider(DataProvider):
 
     async def get_global_stats(self) -> dict[str, Any]:
         """Get global statistics from local session."""
+
         async def _fetch() -> dict[str, Any]:
             stats = await self._session.get_global_stats()
             return _normalize_global_stats_read_model(stats)
+
         return await self._get_cached("global_stats", _fetch)
 
     async def get_torrent_status(self, info_hash_hex: str) -> Optional[dict[str, Any]]:
@@ -2276,13 +2706,21 @@ class LocalDataProvider(DataProvider):
 
     async def list_torrents(self) -> list[dict[str, Any]]:
         """List all torrents from local session."""
+
         async def _fetch() -> list[dict[str, Any]]:
             status = await self._session.get_status()
-            return [_normalize_torrent_read_model(torrent_status) for torrent_status in status.values()]
-        return await self._get_cached("torrent_list", _fetch, ttl=0.5)  # Increased from 0.2s to 0.5s for better balance
+            return [
+                _normalize_torrent_read_model(torrent_status)
+                for torrent_status in status.values()
+            ]
+
+        return await self._get_cached(
+            "torrent_list", _fetch, ttl=0.5
+        )  # Increased from 0.2s to 0.5s for better balance
 
     async def list_xet_folders(self) -> list[dict[str, Any]]:
         """List active XET workspaces from the local runtime."""
+
         async def _fetch() -> list[dict[str, Any]]:
             folders = await self._session.list_xet_folders()
             return [
@@ -2309,6 +2747,7 @@ class LocalDataProvider(DataProvider):
 
     async def get_xet_discovery_status(self) -> dict[str, Any]:
         """Get shared XET discovery backend status from local runtime."""
+
         async def _fetch() -> dict[str, Any]:
             getter = getattr(self._session, "get_xet_discovery_status", None)
             if callable(getter):
@@ -2317,6 +2756,85 @@ class LocalDataProvider(DataProvider):
             return {}
 
         return await self._get_cached("xet_discovery_status", _fetch, ttl=0.5)
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get live IPFS runtime status from local session."""
+
+        async def _fetch() -> dict[str, Any]:
+            getter = getattr(self._session, "get_ipfs_protocol_instance", None)
+            proto = getter(create_if_missing=True) if callable(getter) else None
+            if proto is not None and hasattr(proto, "get_status_summary"):
+                return proto.get_status_summary()
+            return {}
+
+        return await self._get_cached("ipfs_status", _fetch, ttl=0.5)
+
+    async def list_ipfs_content(self) -> list[dict[str, Any]]:
+        """List IPFS content items from local session."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            getter = getattr(self._session, "get_ipfs_protocol_instance", None)
+            proto = getter(create_if_missing=True) if callable(getter) else None
+            if proto is not None and hasattr(proto, "get_all_content_stats"):
+                stats_map = proto.get_all_content_stats()
+                return [{"cid": cid_k, **meta} for cid_k, meta in stats_map.items()]
+            return []
+
+        return await self._get_cached("ipfs_content", _fetch, ttl=0.5)
+
+    async def list_ipfs_peers(self) -> list[dict[str, Any]]:
+        """List connected IPFS peers from local session."""
+
+        async def _fetch() -> list[dict[str, Any]]:
+            getter = getattr(self._session, "get_ipfs_protocol_instance", None)
+            proto = getter(create_if_missing=True) if callable(getter) else None
+            if proto is not None and hasattr(proto, "get_ipfs_peers"):
+                return [
+                    {
+                        "peer_id": p.peer_id,
+                        "multiaddr": p.multiaddr,
+                        "protocols": list(p.protocols),
+                        "last_seen": p.last_seen,
+                        "bytes_sent": p.bytes_sent,
+                        "bytes_received": p.bytes_received,
+                    }
+                    for p in proto.get_ipfs_peers().values()
+                ]
+            return []
+
+        return await self._get_cached("ipfs_peers", _fetch, ttl=0.5)
+
+    async def get_messenger_status(self) -> dict[str, Any]:
+        """Get live P2P messenger status from local session."""
+
+        async def _fetch() -> dict[str, Any]:
+            getter = getattr(self._session, "get_messenger_service", None)
+            svc = getter() if callable(getter) else None
+            if svc is not None and hasattr(svc, "get_status"):
+                return svc.get_status()
+            return {}
+
+        return await self._get_cached("messenger_status", _fetch, ttl=0.4)
+
+    async def list_messenger_contacts(self) -> list[dict[str, Any]]:
+        """List contacts from local session."""
+        getter = getattr(self._session, "get_messenger_service", None)
+        svc = getter() if callable(getter) else None
+        return svc.list_contacts() if svc is not None else []
+
+    async def list_messenger_rooms(self) -> list[dict[str, Any]]:
+        """List rooms from local session."""
+        getter = getattr(self._session, "get_messenger_service", None)
+        svc = getter() if callable(getter) else None
+        return svc.list_rooms() if svc is not None else []
+
+    async def list_messenger_messages(
+        self, room_id: Optional[str] = None, limit: int = 80
+    ) -> list[dict[str, Any]]:
+        """List messages from local session."""
+        getter = getattr(self._session, "get_messenger_service", None)
+        svc = getter() if callable(getter) else None
+        return svc.list_messages(room_id, limit=limit) if svc is not None else []
 
     async def get_torrent_peers(self, info_hash_hex: str) -> list[dict[str, Any]]:
         """Get peers for a torrent from local session."""
@@ -2350,7 +2868,9 @@ class LocalDataProvider(DataProvider):
                 torrent_session = self._session.torrents.get(info_hash)
 
             if not torrent_session:
-                logger.debug("Torrent session not found for info_hash: %s", info_hash_hex[:8])
+                logger.debug(
+                    "Torrent session not found for info_hash: %s", info_hash_hex[:8]
+                )
                 return []
 
             # Extract file information from torrent data
@@ -2369,7 +2889,9 @@ class LocalDataProvider(DataProvider):
                     file_info = file_info.model_dump()
 
             if not file_info:
-                logger.debug("No file_info found in torrent data for %s", info_hash_hex[:8])
+                logger.debug(
+                    "No file_info found in torrent data for %s", info_hash_hex[:8]
+                )
                 return []
 
             # Handle single-file and multi-file torrents
@@ -2386,25 +2908,28 @@ class LocalDataProvider(DataProvider):
                         total_pieces = len(torrent_session.piece_manager.pieces)
                         if total_pieces > 0:
                             verified_pieces = sum(
-                                1 for p in torrent_session.piece_manager.pieces
+                                1
+                                for p in torrent_session.piece_manager.pieces
                                 if p.state.name == "VERIFIED"  # type: ignore[attr-defined]
                             )
                             progress = verified_pieces / total_pieces
                     except Exception:
                         pass
 
-                files_list.append({
-                    "index": 0,
-                    "path": file_path,
-                    "name": file_name,
-                    "size": file_size,
-                    "progress": progress,
-                    "priority": "normal",  # Default priority
-                    "selected": True,  # Single file is always selected
-                    "attributes": None,
-                    "mime_type": _guess_media_metadata(file_path)[0],
-                    "is_media": _guess_media_metadata(file_path)[1],
-                })
+                files_list.append(
+                    {
+                        "index": 0,
+                        "path": file_path,
+                        "name": file_name,
+                        "size": file_size,
+                        "progress": progress,
+                        "priority": "normal",  # Default priority
+                        "selected": True,  # Single file is always selected
+                        "attributes": None,
+                        "mime_type": _guess_media_metadata(file_path)[0],
+                        "is_media": _guess_media_metadata(file_path)[1],
+                    }
+                )
             elif file_info.get("type") == "multi":
                 # Multi-file torrent
                 files = file_info.get("files", [])
@@ -2431,7 +2956,8 @@ class LocalDataProvider(DataProvider):
                                 total_pieces = len(torrent_session.piece_manager.pieces)
                                 if total_pieces > 0:
                                     verified_pieces = sum(
-                                        1 for p in torrent_session.piece_manager.pieces
+                                        1
+                                        for p in torrent_session.piece_manager.pieces
                                         if p.state.name == "VERIFIED"  # type: ignore[attr-defined]
                                     )
                                     # Approximate: assume uniform distribution
@@ -2439,18 +2965,20 @@ class LocalDataProvider(DataProvider):
                             except Exception:
                                 pass
 
-                        files_list.append({
-                            "index": idx,
-                            "path": full_path,
-                            "name": file_name,
-                            "size": file_size,
-                            "progress": progress,
-                            "priority": "normal",  # Default priority
-                            "selected": True,  # Default to selected
-                            "attributes": file_data.get("attributes"),
-                            "mime_type": _guess_media_metadata(full_path)[0],
-                            "is_media": _guess_media_metadata(full_path)[1],
-                        })
+                        files_list.append(
+                            {
+                                "index": idx,
+                                "path": full_path,
+                                "name": file_name,
+                                "size": file_size,
+                                "progress": progress,
+                                "priority": "normal",  # Default priority
+                                "selected": True,  # Default to selected
+                                "attributes": file_data.get("attributes"),
+                                "mime_type": _guess_media_metadata(full_path)[0],
+                                "is_media": _guess_media_metadata(full_path)[1],
+                            }
+                        )
 
             return files_list
         except Exception as e:
@@ -2463,7 +2991,9 @@ class LocalDataProvider(DataProvider):
     ) -> Optional[dict[str, Any]]:
         """Get media stream status from local session state."""
         try:
-            return await self._session.get_media_stream_status(info_hash_hex=info_hash_hex)
+            return await self._session.get_media_stream_status(
+                info_hash_hex=info_hash_hex
+            )
         except Exception as e:
             logger.debug("Error getting local media status: %s", e)
             return None
@@ -2482,7 +3012,9 @@ class LocalDataProvider(DataProvider):
                 torrent_session = self._session.torrents.get(info_hash)
 
             if not torrent_session:
-                logger.debug("Torrent session not found for info_hash: %s", info_hash_hex[:8])
+                logger.debug(
+                    "Torrent session not found for info_hash: %s", info_hash_hex[:8]
+                )
                 return []
 
             # Extract tracker URLs from torrent data
@@ -2523,15 +3055,17 @@ class LocalDataProvider(DataProvider):
             # accessing tracker client state, which may not be directly available
             for url in announce_urls:
                 if url:  # Skip empty URLs
-                    trackers_list.append({
-                        "url": url,
-                        "status": "unknown",  # Would need tracker client to get actual status
-                        "seeds": 0,  # Would need last scrape response
-                        "peers": 0,  # Would need last scrape response
-                        "downloaders": 0,  # Would need last scrape response
-                        "last_update": 0.0,  # Would need last announce time
-                        "error": None,  # Would need tracker error state
-                    })
+                    trackers_list.append(
+                        {
+                            "url": url,
+                            "status": "unknown",  # Would need tracker client to get actual status
+                            "seeds": 0,  # Would need last scrape response
+                            "peers": 0,  # Would need last scrape response
+                            "downloaders": 0,  # Would need last scrape response
+                            "last_update": 0.0,  # Would need last announce time
+                            "error": None,  # Would need tracker error state
+                        }
+                    )
 
             return trackers_list
         except Exception as e:
@@ -2574,7 +3108,7 @@ class LocalDataProvider(DataProvider):
 
     async def get_piece_health(self, info_hash_hex: str) -> dict[str, Any]:
         """Aggregate piece availability and selection metrics locally.
-        
+
         Returns enhanced piece health data including:
         - Availability array and histogram
         - Prioritized piece IDs for coloring
@@ -2591,12 +3125,18 @@ class LocalDataProvider(DataProvider):
         if info_hash is not None:
             async with self._session.lock:
                 torrent_session = self._session.torrents.get(info_hash)
-            piece_manager = getattr(torrent_session, "piece_manager", None) if torrent_session else None
+            piece_manager = (
+                getattr(torrent_session, "piece_manager", None)
+                if torrent_session
+                else None
+            )
             if piece_manager and hasattr(piece_manager, "get_piece_selection_metrics"):
                 try:
                     piece_selection = piece_manager.get_piece_selection_metrics()
                 except Exception as exc:
-                    logger.debug("Error collecting local piece selection metrics: %s", exc)
+                    logger.debug(
+                        "Error collecting local piece selection metrics: %s", exc
+                    )
 
         histogram = self._build_availability_histogram(availability)
 
@@ -2611,7 +3151,8 @@ class LocalDataProvider(DataProvider):
             if not prioritized_pieces and availability:
                 min_availability = min(availability)
                 prioritized_pieces = [
-                    i for i, count in enumerate(availability)
+                    i
+                    for i, count in enumerate(availability)
                     if count == min_availability and count > 0
                 ][:10]  # Limit to top 10
 
@@ -2639,6 +3180,7 @@ class LocalDataProvider(DataProvider):
         """Get metrics from local metrics collector."""
         try:
             from ccbt.monitoring import get_metrics_collector
+
             collector = get_metrics_collector()
             if collector:
                 return {
@@ -2687,6 +3229,7 @@ class LocalDataProvider(DataProvider):
         """Get system metrics from local metrics collector."""
         try:
             from ccbt.monitoring import get_metrics_collector
+
             metrics_collector = get_metrics_collector()
             if metrics_collector:
                 system_metrics = metrics_collector.get_system_metrics()
@@ -2710,6 +3253,7 @@ class LocalDataProvider(DataProvider):
 
     async def get_peer_metrics(self) -> dict[str, Any]:
         """Get global peer metrics across all torrents from local session."""
+
         async def _fetch() -> dict[str, Any]:
             try:
                 return await self._session.get_global_peer_metrics()
@@ -2808,13 +3352,23 @@ class LocalDataProvider(DataProvider):
 
                     metrics["total_queries"] = total_q
                     metrics["total_peers_found"] = total_peers
-                    metrics["peers_found_per_query"] = total_peers / total_q if total_q > 0 else 0.0
-                    metrics["query_depth_achieved"] = sum(query_depths) / len(query_depths) if query_depths else 0.0
-                    metrics["nodes_queried_per_query"] = sum(nodes_queried) / len(nodes_queried) if nodes_queried else 0.0
+                    metrics["peers_found_per_query"] = (
+                        total_peers / total_q if total_q > 0 else 0.0
+                    )
+                    metrics["query_depth_achieved"] = (
+                        sum(query_depths) / len(query_depths) if query_depths else 0.0
+                    )
+                    metrics["nodes_queried_per_query"] = (
+                        sum(nodes_queried) / len(nodes_queried)
+                        if nodes_queried
+                        else 0.0
+                    )
                     metrics["last_query_duration"] = last_query.get("duration", 0.0)
                     metrics["last_query_peers_found"] = last_query.get("peers_found", 0)
                     metrics["last_query_depth"] = last_query.get("depth", 0)
-                    metrics["last_query_nodes_queried"] = last_query.get("nodes_queried", 0)
+                    metrics["last_query_nodes_queried"] = last_query.get(
+                        "nodes_queried", 0
+                    )
                     metrics["bootstrap_success_count"] = dht_metrics.get(
                         "bootstrap_success_count", 0
                     )
@@ -2877,13 +3431,19 @@ class LocalDataProvider(DataProvider):
 
                 dht_client = getattr(torrent_session, "dht_client", None)
                 if not dht_client and hasattr(torrent_session, "session_manager"):
-                    dht_client = getattr(torrent_session.session_manager, "dht_client", None)
+                    dht_client = getattr(
+                        torrent_session.session_manager, "dht_client", None
+                    )
                 if dht_client and hasattr(dht_client, "routing_table"):
                     routing_table = getattr(dht_client.routing_table, "nodes", None)
                     try:
-                        metrics["routing_table_size"] = len(routing_table) if routing_table is not None else 0
+                        metrics["routing_table_size"] = (
+                            len(routing_table) if routing_table is not None else 0
+                        )
                     except TypeError:
-                        metrics["routing_table_size"] = getattr(dht_client.routing_table, "size", 0)
+                        metrics["routing_table_size"] = getattr(
+                            dht_client.routing_table, "size", 0
+                        )
 
                 health_score, health_label = _compute_dht_health_score(metrics)
                 metrics["health_score"] = health_score
@@ -2904,7 +3464,9 @@ class LocalDataProvider(DataProvider):
                 key=lambda item: item.get("health_score", 0.0),
             )[: max(1, limit)]
 
-            overall_health = sum(item["health_score"] for item in summary_items) / len(summary_items)
+            overall_health = sum(item["health_score"] for item in summary_items) / len(
+                summary_items
+            )
 
             return {
                 "updated_at": time.time(),
@@ -2925,10 +3487,11 @@ class LocalDataProvider(DataProvider):
 
     async def get_peer_quality_distribution(self) -> dict[str, Any]:
         """Aggregate peer quality distribution metrics from local session.
-        
+
         Note: Local session may not have detailed peer quality metrics.
         This implementation aggregates from available peer data.
         """
+
         async def _fetch() -> dict[str, Any]:
             torrents = await self.list_torrents()
             if not torrents:
@@ -3000,14 +3563,20 @@ class LocalDataProvider(DataProvider):
                         }
                     else:
                         # Update if better quality
-                        if quality_score > all_peers[peer_key].get("quality_score", 0.0):
-                            all_peers[peer_key].update({
-                                "quality_score": quality_score,
-                                "download_rate": download_rate,
-                                "upload_rate": upload_rate,
-                            })
+                        if quality_score > all_peers[peer_key].get(
+                            "quality_score", 0.0
+                        ):
+                            all_peers[peer_key].update(
+                                {
+                                    "quality_score": quality_score,
+                                    "download_rate": download_rate,
+                                    "upload_rate": upload_rate,
+                                }
+                            )
                         if info_hash_hex not in all_peers[peer_key].get("torrents", []):
-                            all_peers[peer_key].setdefault("torrents", []).append(info_hash_hex)
+                            all_peers[peer_key].setdefault("torrents", []).append(
+                                info_hash_hex
+                            )
 
                     # Categorize
                     if quality_score >= 0.7:
@@ -3017,19 +3586,23 @@ class LocalDataProvider(DataProvider):
                     else:
                         low_quality += 1
 
-                avg_quality = sum(peer_qualities) / len(peer_qualities) if peer_qualities else 0.0
+                avg_quality = (
+                    sum(peer_qualities) / len(peer_qualities) if peer_qualities else 0.0
+                )
                 total_quality_sum += avg_quality * len(peers)
                 total_peers_counted += len(peers)
 
-                per_torrent_summaries.append({
-                    "info_hash": info_hash_hex,
-                    "name": torrent.get("name") or info_hash_hex[:12],
-                    "total_peers_ranked": len(peers),
-                    "average_quality_score": avg_quality,
-                    "high_quality_peers": high_quality,
-                    "medium_quality_peers": medium_quality,
-                    "low_quality_peers": low_quality,
-                })
+                per_torrent_summaries.append(
+                    {
+                        "info_hash": info_hash_hex,
+                        "name": torrent.get("name") or info_hash_hex[:12],
+                        "total_peers_ranked": len(peers),
+                        "average_quality_score": avg_quality,
+                        "high_quality_peers": high_quality,
+                        "medium_quality_peers": medium_quality,
+                        "low_quality_peers": low_quality,
+                    }
+                )
 
             # Calculate overall distribution
             quality_tiers = {
@@ -3051,7 +3624,11 @@ class LocalDataProvider(DataProvider):
                     quality_tiers["poor"] += 1
 
             # Calculate overall average quality
-            average_quality = total_quality_sum / total_peers_counted if total_peers_counted > 0 else 0.0
+            average_quality = (
+                total_quality_sum / total_peers_counted
+                if total_peers_counted > 0
+                else 0.0
+            )
 
             # Get top 10 peers by quality score
             top_peers_list = sorted(
@@ -3075,10 +3652,11 @@ class LocalDataProvider(DataProvider):
 
     async def get_global_kpis(self) -> dict[str, Any]:
         """Get global Key Performance Indicators from local session.
-        
+
         Note: Local session may not have all detailed global metrics.
         This implementation aggregates from available session data.
         """
+
         async def _fetch() -> dict[str, Any]:
             try:
                 # Get global stats
@@ -3111,9 +3689,20 @@ class LocalDataProvider(DataProvider):
                 avg_upload_rate = total_upload_rate / len(peers) if peers else 0.0
 
                 # Calculate efficiency metrics (simplified)
-                bandwidth_utilization = min(1.0, (total_download_rate + total_upload_rate) / (10 * 1024 * 1024)) if peers else 0.0
-                connection_efficiency = active_peers / max(total_peers, 1) if total_peers > 0 else 0.0
-                overall_efficiency = (bandwidth_utilization + connection_efficiency) / 2.0
+                bandwidth_utilization = (
+                    min(
+                        1.0,
+                        (total_download_rate + total_upload_rate) / (10 * 1024 * 1024),
+                    )
+                    if peers
+                    else 0.0
+                )
+                connection_efficiency = (
+                    active_peers / max(total_peers, 1) if total_peers > 0 else 0.0
+                )
+                overall_efficiency = (
+                    bandwidth_utilization + connection_efficiency
+                ) / 2.0
 
                 return {
                     "total_peers": total_peers,
@@ -3126,10 +3715,12 @@ class LocalDataProvider(DataProvider):
                     "overall_efficiency": overall_efficiency,
                     "bandwidth_utilization": bandwidth_utilization,
                     "connection_efficiency": connection_efficiency,
-                    "resource_utilization": float(system_metrics.get("cpu_usage", 0.0)) / 100.0,
+                    "resource_utilization": float(system_metrics.get("cpu_usage", 0.0))
+                    / 100.0,
                     "peer_efficiency": connection_efficiency,
                     "cpu_usage": float(system_metrics.get("cpu_usage", 0.0)) / 100.0,
-                    "memory_usage": float(system_metrics.get("memory_usage", 0.0)) / 100.0,
+                    "memory_usage": float(system_metrics.get("memory_usage", 0.0))
+                    / 100.0,
                     "disk_usage": float(system_metrics.get("disk_usage", 0.0)) / 100.0,
                 }
             except Exception as e:
@@ -3167,6 +3758,7 @@ class LocalDataProvider(DataProvider):
 
             # Get metrics collector for peer performance
             from ccbt.monitoring import get_metrics_collector
+
             metrics_collector = get_metrics_collector()
 
             top_peers = []
@@ -3188,27 +3780,33 @@ class LocalDataProvider(DataProvider):
                 if metrics_collector:
                     peer_metrics = metrics_collector.get_peer_metrics(peer_key)
                     if peer_metrics:
-                        peer_metrics_data.update({
-                            "request_latency": peer_metrics.request_latency,
-                            "pieces_served": peer_metrics.pieces_served,
-                            "pieces_received": peer_metrics.pieces_received,
-                            "connection_duration": peer_metrics.connection_duration,
-                            "consecutive_failures": peer_metrics.consecutive_failures,
-                            "bytes_downloaded": peer_metrics.bytes_downloaded,
-                            "bytes_uploaded": peer_metrics.bytes_uploaded,
-                        })
+                        peer_metrics_data.update(
+                            {
+                                "request_latency": peer_metrics.request_latency,
+                                "pieces_served": peer_metrics.pieces_served,
+                                "pieces_received": peer_metrics.pieces_received,
+                                "connection_duration": peer_metrics.connection_duration,
+                                "consecutive_failures": peer_metrics.consecutive_failures,
+                                "bytes_downloaded": peer_metrics.bytes_downloaded,
+                                "bytes_uploaded": peer_metrics.bytes_uploaded,
+                            }
+                        )
 
-                top_peers.append({
-                    "peer_key": peer_key,
-                    **peer_metrics_data,
-                })
+                top_peers.append(
+                    {
+                        "peer_key": peer_key,
+                        **peer_metrics_data,
+                    }
+                )
 
             # Sort by download rate
             top_peers.sort(key=lambda p: p.get("download_rate", 0.0), reverse=True)
 
             # Calculate piece download rate (estimate)
             piece_size = 16384  # Default piece size
-            piece_download_rate = status.get("download_rate", 0.0) / piece_size if piece_size > 0 else 0.0
+            piece_download_rate = (
+                status.get("download_rate", 0.0) / piece_size if piece_size > 0 else 0.0
+            )
 
             return {
                 "info_hash": info_hash_hex,
@@ -3230,7 +3828,9 @@ class LocalDataProvider(DataProvider):
             return {}
 
 
-def create_data_provider(session: AsyncSessionManager, executor: Optional[Any] = None) -> DataProvider:
+def create_data_provider(
+    session: AsyncSessionManager, executor: Optional[Any] = None
+) -> DataProvider:
     """Create appropriate data provider based on session type.
 
     Args:
@@ -3254,7 +3854,7 @@ def create_data_provider(session: AsyncSessionManager, executor: Optional[Any] =
             return DaemonDataProvider(session._client, executor, adapter=session)  # type: ignore[attr-defined]
         # Fallback: create a new IPC client
         from ccbt.daemon.ipc_client import IPCClient
+
         ipc_client = IPCClient()
         return DaemonDataProvider(ipc_client, executor, adapter=session)
     return LocalDataProvider(session)
-

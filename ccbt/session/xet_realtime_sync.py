@@ -53,6 +53,19 @@ class XetRealtimeSync:
             self.logger.warning("Real-time sync already running")
             return
 
+        existing_meta = getattr(
+            getattr(self.folder, "sync_manager", None),
+            "file_metadata_by_path",
+            None,
+        )
+        folder_root = getattr(self.folder, "folder_path", None)
+        if isinstance(existing_meta, dict) and folder_root is not None:
+            self._last_chunk_hashes = {
+                rel_path: meta.file_hash
+                for rel_path, meta in existing_meta.items()
+                if hasattr(meta, "file_hash") and (folder_root / rel_path).is_file()
+            }
+
         self._is_running = True
         self._sync_task = asyncio.create_task(self._sync_loop())
         self.logger.info(

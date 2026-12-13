@@ -13,7 +13,10 @@ Based on reference implementations:
 from __future__ import annotations
 
 import logging
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator, Optional
+
+if TYPE_CHECKING:
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +43,22 @@ class GearhashChunker:
 
     """
 
-    def __init__(self, target_size: int = TARGET_CHUNK_SIZE):
-        """Initialize chunker with target chunk size.
+    def __init__(
+        self,
+        target_size: int = TARGET_CHUNK_SIZE,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ):
+        """Initialize chunker with target chunk size and optional magic profile.
 
         Args:
             target_size: Target chunk size; must be a power of two.
                 The upstream suite uses 65536 (64 KiB). Other values
                 produce a different, non-interoperable namespace and
                 are rejected at the configuration layer.
+            magic_profile: Optional XetMagicProfile; when ``gear_xor_masks`` is
+                set (``custom_keyed`` mode), XOR-permutes all 256 Gearhash table
+                entries to randomize chunk cut boundaries for unauthorized observers.
 
         """
         if target_size <= 64 or target_size & (target_size - 1):
@@ -59,7 +70,18 @@ class GearhashChunker:
         mask = target_size - 1
         # Shift the mask all the way left (upstream chunking.rs).
         self.mask = (mask << (64 - mask.bit_length())) & _UINT64_MASK if mask else 0
-        self.gear_table = self._init_gear_table()
+        base_table = self._init_gear_table()
+        if (
+            magic_profile is not None
+            and magic_profile.gear_xor_masks is not None
+            and len(magic_profile.gear_xor_masks) == 256
+        ):
+            self.gear_table = [
+                (base_table[i] ^ magic_profile.gear_xor_masks[i]) & _UINT64_MASK
+                for i in range(256)
+            ]
+        else:
+            self.gear_table = base_table
         self._hash = 0
         self._buffer = bytearray()
 
@@ -352,6 +374,8 @@ class GearhashChunker:
 
     def feed(self, data: bytes) -> list[bytes]:
         """Feed data and return any completed chunks (streaming API)."""
+        if not data:
+            return []
         chunks: list[bytes] = []
         table = self.gear_table
         mask = self.mask
@@ -359,7 +383,86 @@ class GearhashChunker:
         maximum = self.maximum_chunk
         h = self._hash
         buf = self._buffer
-        for b in data:
+        mv = memoryview(data)
+        data_len = len(mv)
+        pos = 0
+
+        # Fast-skip invariant: Gearhash shifts left by 1 bit per byte modulo 2^64,
+        # so after 64 bytes any prior hash state has been shifted completely out
+        # (2^64 * h_0 == 0 mod 2^64). When minimum >= 64, h at `size == minimum`
+        # depends exclusively on the 64 bytes immediately preceding `minimum`.
+        can_skip = minimum >= 64
+
+        while pos < data_len:
+            buf_len = len(buf)
+            # Zero-copy fast path when buffer is empty and enough bytes remain for minimum_chunk
+            if buf_len == 0 and can_skip and (data_len - pos) >= minimum:
+                chunk_start = pos
+                min_end = chunk_start + minimum
+                h = 0
+                for p in range(min_end - 64, min_end):
+                    h = ((h << 1) + table[mv[p]]) & _UINT64_MASK
+                if minimum >= maximum or (h & mask) == 0:
+                    chunks.append(bytes(mv[chunk_start:min_end]))
+                    pos = min_end
+                    h = 0
+                    continue
+                max_end = min(data_len, chunk_start + maximum)
+                hit_end = -1
+                for p in range(min_end, max_end):
+                    h = ((h << 1) + table[mv[p]]) & _UINT64_MASK
+                    if (h & mask) == 0:
+                        hit_end = p + 1
+                        break
+                if hit_end != -1:
+                    chunks.append(bytes(mv[chunk_start:hit_end]))
+                    pos = hit_end
+                    h = 0
+                    continue
+                if (max_end - chunk_start) >= maximum:
+                    chunks.append(bytes(mv[chunk_start:max_end]))
+                    pos = max_end
+                    h = 0
+                    continue
+                buf.extend(mv[chunk_start:data_len])
+                pos = data_len
+                break
+
+            # Cross-call buffer path: jump straight to minimum when >=64 new bytes reach minimum
+            if buf_len < minimum and can_skip:
+                need = minimum - buf_len
+                avail = data_len - pos
+                if avail < need:
+                    # Still below minimum after consuming all remaining data
+                    buf.extend(mv[pos:data_len])
+                    pos = data_len
+                    new_len = len(buf)
+                    if new_len > minimum - 64:
+                        # Recompute rolling state over the trailing <=64 bytes so subsequent
+                        # tiny feeds (<64 bytes) crossing `minimum` have exact state.
+                        tail_start = max(0, new_len - 64)
+                        h = 0
+                        for b in buf[tail_start:]:
+                            h = ((h << 1) + table[b]) & _UINT64_MASK
+                    else:
+                        h = 0
+                    break
+                if need >= 64:
+                    end_min = pos + need
+                    buf.extend(mv[pos:end_min])
+                    h = 0
+                    for p in range(end_min - 64, end_min):
+                        h = ((h << 1) + table[mv[p]]) & _UINT64_MASK
+                    pos = end_min
+                    if minimum >= maximum or (h & mask) == 0:
+                        chunks.append(bytes(buf))
+                        buf = bytearray()
+                        h = 0
+                    continue
+
+            # Byte-exact fallback for small residual spans or once size >= minimum
+            b = mv[pos]
+            pos += 1
             buf.append(b)
             h = ((h << 1) + table[b]) & _UINT64_MASK
             size = len(buf)
@@ -367,6 +470,7 @@ class GearhashChunker:
                 chunks.append(bytes(buf))
                 buf = bytearray()
                 h = 0
+
         self._hash = h
         self._buffer = buf
         return chunks
@@ -379,11 +483,22 @@ class GearhashChunker:
         self.reset()
         return [chunk]
 
+    def _isolated_clone(self) -> GearhashChunker:
+        """Create a lightweight thread-local state clone sharing immutable parameters."""
+        clone = GearhashChunker.__new__(GearhashChunker)
+        clone.target_size = self.target_size
+        clone.minimum_chunk = self.minimum_chunk
+        clone.maximum_chunk = self.maximum_chunk
+        clone.mask = self.mask
+        clone.gear_table = self.gear_table
+        clone.reset()
+        return clone
+
     def chunk_buffer(self, data: bytes) -> list[bytes]:
-        """Chunk data using Gearhash CDC (upstream scalar algorithm)."""
-        self.reset()
-        chunks = self.feed(data)
-        chunks.extend(self.finalize())
+        """Chunk data using Gearhash CDC (thread-safe via isolated streaming state)."""
+        worker = self._isolated_clone()
+        chunks = worker.feed(data)
+        chunks.extend(worker.finalize())
         return chunks
 
     def _find_chunk_boundary(
@@ -397,35 +512,47 @@ class GearhashChunker:
         """Return the end offset of the first chunk in data[start_pos:].
 
         Kept for internal callers; implemented on the canonical
-        per-byte Gearhash state machine so results always match
-        chunk_buffer.
+        Gearhash state machine so results always match chunk_buffer.
         """
+        remaining = len(data) - start_pos
+        if remaining <= 0:
+            return len(data)
+        minimum = self.minimum_chunk
+        maximum = self.maximum_chunk
+        if remaining < minimum:
+            return len(data)
         table = self.gear_table
+        mask = self.mask
         h = 0
-        for size, pos in enumerate(range(start_pos, len(data)), start=1):
+        min_end = start_pos + minimum
+        warmup_start = min_end - 64 if minimum >= 64 else start_pos
+        for pos in range(warmup_start, min_end):
             h = ((h << 1) + table[data[pos]]) & _UINT64_MASK
-            if size >= self.minimum_chunk and (
-                size >= self.maximum_chunk or (h & self.mask) == 0
-            ):
+        if minimum >= maximum or (h & mask) == 0:
+            return min_end
+        limit = min(len(data), start_pos + maximum)
+        for pos in range(min_end, limit):
+            h = ((h << 1) + table[data[pos]]) & _UINT64_MASK
+            if (h & mask) == 0:
                 return pos + 1
-        return len(data)
+        return limit
 
     def chunk_file(
         self, file_path: str, chunk_size_hint: int = 1024 * 1024
     ) -> Iterator[bytes]:
-        """Chunk a file incrementally; identical boundaries to chunk_buffer."""
-        self.reset()
+        """Chunk a file incrementally; thread-safe and identical to chunk_buffer."""
+        worker = self._isolated_clone()
         with open(file_path, "rb") as f:
             while True:
                 block = f.read(chunk_size_hint)
                 if not block:
                     break
-                yield from self.feed(block)
-        yield from self.finalize()
+                yield from worker.feed(block)
+        yield from worker.finalize()
 
     def chunk_stream(self, stream: Iterator[bytes]) -> Iterator[bytes]:
-        """Chunk a stream; identical boundaries to chunk_buffer."""
-        self.reset()
+        """Chunk a stream; thread-safe and identical to chunk_buffer."""
+        worker = self._isolated_clone()
         for block in stream:
-            yield from self.feed(block)
-        yield from self.finalize()
+            yield from worker.feed(block)
+        yield from worker.finalize()

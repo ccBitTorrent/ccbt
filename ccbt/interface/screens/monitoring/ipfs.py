@@ -1,70 +1,105 @@
-"""IPFS management monitoring screen."""
+"""IPFS management monitoring screen (executor & DataProvider backed)."""
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
-
-if TYPE_CHECKING:
-    from textual.app import ComposeResult
-    from textual.containers import Horizontal, Vertical
-    from textual.widgets import Button, Footer, Header, Input, Static
-else:
-    try:
-        from textual.app import ComposeResult
-        from textual.containers import (
-            Horizontal,
-            Vertical,
-        )
-        from textual.widgets import (
-            Button,
-            Footer,
-            Header,
-            Input,
-            Static,
-        )
-    except ImportError:
-        ComposeResult = None  # type: ignore[assignment, misc]
-        Horizontal = None  # type: ignore[assignment, misc]
-        Vertical = None  # type: ignore[assignment, misc]
-        Button = None  # type: ignore[assignment, misc]
-        Footer = None  # type: ignore[assignment, misc]
-        Header = None  # type: ignore[assignment, misc]
-        Input = None  # type: ignore[assignment, misc]
-        Static = None  # type: ignore[assignment, misc]
 
 from rich.panel import Panel
 from rich.table import Table
 
 from ccbt.interface.commands.executor import CommandExecutor
 from ccbt.interface.screens.base import MonitoringScreen
+from ccbt.interface.screens.monitoring.domains import parse_domain_kwargs
+
+if TYPE_CHECKING:
+    from textual.app import ComposeResult
+    from textual.containers import Horizontal, Vertical
+    from textual.widgets import Button, DataTable, Footer, Header, Input, Static
+else:
+    try:
+        from textual.app import ComposeResult
+        from textual.containers import Horizontal, Vertical
+        from textual.widgets import (
+            Button,
+            DataTable,
+            Footer,
+            Header,
+            Input,
+            Static,
+        )
+    except ImportError:  # pragma: no cover
+        ComposeResult = None  # type: ignore[assignment, misc]
+        Horizontal = object  # type: ignore[assignment, misc]
+        Vertical = object  # type: ignore[assignment, misc]
+        Button = object  # type: ignore[assignment, misc]
+        DataTable = object  # type: ignore[assignment, misc]
+        Footer = object  # type: ignore[assignment, misc]
+        Header = object  # type: ignore[assignment, misc]
+        Input = object  # type: ignore[assignment, misc]
+        Static = object  # type: ignore[assignment, misc]
+
+
+def _human_bytes(num_bytes: int) -> str:
+    value = float(max(0, int(num_bytes)))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{int(num_bytes)} B"
 
 
 class IPFSManagementScreen(MonitoringScreen):  # type: ignore[misc]
-    """Screen to manage IPFS protocol (content-addressed storage)."""
+    """Interactive screen to manage IPFS content, pins, gateways, and swarm peers."""
+
+    COMMANDS: ClassVar[tuple[str, ...]] = (
+        "ipfs.status",
+        "ipfs.enable",
+        "ipfs.disable",
+        "ipfs.add",
+        "ipfs.get",
+        "ipfs.pin",
+        "ipfs.unpin",
+        "ipfs.list_content",
+        "ipfs.stats",
+        "ipfs.list_peers",
+        "ipfs.connect_peer",
+        "ipfs.disconnect_peer",
+        "ipfs.find_providers",
+        "ipfs.add_gateway",
+        "ipfs.remove_gateway",
+    )
 
     CSS = """
-    #content {
+    #ipfs_root {
         height: 1fr;
         overflow-y: auto;
     }
     #status_panel {
         height: auto;
-        min-height: 8;
+        min-height: 5;
     }
-    #performance_metrics {
+    #ipfs_tables_row {
         height: 1fr;
         min-height: 8;
     }
-    #content_table {
+    #ipfs_content_table {
+        width: 2fr;
         height: 1fr;
-        min-height: 10;
     }
-    #peers_table {
+    #ipfs_peers_table {
+        width: 1fr;
         height: 1fr;
-        min-height: 10;
+    }
+    #ipfs_input_row {
+        height: 3;
     }
     #actions {
         height: 3;
+    }
+    #ipfs_feedback {
+        height: auto;
+        min-height: 3;
     }
     """
 
@@ -72,472 +107,403 @@ class IPFSManagementScreen(MonitoringScreen):  # type: ignore[misc]
         ("escape", "back", "Back"),
         ("q", "quit", "Quit"),
         ("r", "refresh", "Refresh"),
-        ("a", "add", "Add File"),
-        ("g", "get", "Get Content"),
+        ("e", "enable_ipfs", "Enable"),
+        ("d", "disable_ipfs", "Disable"),
+        ("a", "add", "Add Path"),
+        ("g", "get", "Get CID"),
         ("p", "pin", "Pin"),
         ("u", "unpin", "Unpin"),
+        ("f", "find_providers", "Providers"),
+        ("c", "connect_peer", "Connect Peer"),
     ]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Initialize IPFS management screen state."""
+        super().__init__(*args, **kwargs)
+        self._content_cids_by_row: list[str] = []
+        self._peer_ids_by_row: list[str] = []
+        self._last_feedback: str = "Enter a file/folder path, CID / ipfs:// URI, peer multiaddr, or gateway URL below."
+        self._tables_initialized: bool = False
 
     def compose(self) -> ComposeResult:  # pragma: no cover
         """Compose the IPFS management screen."""
         yield Header()
-        with Vertical():
+        with Vertical(id="ipfs_root"):
             yield Static(id="status_panel")
-            yield Static(id="performance_metrics")
-            with Horizontal():
-                with Vertical():
-                    yield Static(id="content_table")
-                with Vertical():
-                    yield Static(id="peers_table")
+            with Horizontal(id="ipfs_tables_row"):
+                yield DataTable(id="ipfs_content_table", zebra_stripes=True)
+                yield DataTable(id="ipfs_peers_table", zebra_stripes=True)
+            with Horizontal(id="ipfs_input_row"):
+                yield Input(
+                    placeholder="Path, CID / ipfs://..., multiaddr, or gateway URL",
+                    id="ipfs_primary_input",
+                )
+                yield Input(
+                    placeholder="Optional: output path (for Get) or pin=true",
+                    id="ipfs_secondary_input",
+                )
             with Horizontal(id="actions"):
-                yield Button("Add File", id="add", variant="primary")
-                yield Button("Get Content", id="get", variant="default")
+                yield Button("Enable", id="enable", variant="success")
+                yield Button("Disable", id="disable", variant="default")
+                yield Button("Add", id="add", variant="primary")
+                yield Button("Get", id="get", variant="default")
                 yield Button("Pin", id="pin", variant="default")
                 yield Button("Unpin", id="unpin", variant="default")
+                yield Button("Providers", id="providers", variant="default")
+                yield Button("+Peer", id="connect_peer", variant="default")
+                yield Button("-Peer", id="disconnect_peer", variant="default")
+                yield Button("+GW", id="add_gw", variant="default")
+                yield Button("-GW", id="rm_gw", variant="default")
+                yield Button("Stats", id="stats", variant="default")
                 yield Button("Refresh", id="refresh", variant="default")
+            yield Static(id="ipfs_feedback")
         yield Footer()
 
-    async def on_mount(self) -> None:  # type: ignore[override]  # pragma: no cover
-        """Mount the screen and initialize command executor."""
-        # Initialize command executor
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
-        # Try to get statusbar reference if available
-        try:
-            self.statusbar = self.query_one("#statusbar", Static)
-        except Exception:
-            # Statusbar not available, try to get from app if it's TerminalDashboard
+    def _ensure_executor_and_tables(self) -> None:
+        if getattr(self, "_command_executor", None) is None:
+            app_exec = getattr(getattr(self, "app", None), "_command_executor", None)
+            self._command_executor = app_exec or CommandExecutor(self.session)
+        if getattr(self, "_data_provider", None) is None:
+            self._data_provider = getattr(
+                getattr(self, "app", None), "_data_provider", None
+            )
+        if not self._tables_initialized:
             try:
-                app = self.app
-                if hasattr(app, "statusbar"):
-                    self.statusbar = app.statusbar
+                ctable = self.query_one("#ipfs_content_table", DataTable)
+                ctable.clear(columns=True)
+                ctable.add_columns("CID", "Name", "Size", "Blocks", "Pinned")
+                ctable.cursor_type = "row"
+                ptable = self.query_one("#ipfs_peers_table", DataTable)
+                ptable.clear(columns=True)
+                ptable.add_columns("Peer ID", "Multiaddr", "Traffic")
+                ptable.cursor_type = "row"
+                self._tables_initialized = True
             except Exception:
-                self.statusbar = None
+                pass
+
+    async def on_mount(self) -> None:  # type: ignore[override]  # pragma: no cover
+        """Mount the screen and populate live IPFS data."""
+        self._ensure_executor_and_tables()
         await self._refresh_data()
 
-    async def _refresh_data(self) -> None:  # pragma: no cover
-        """Refresh IPFS protocol status, content, and peers."""
+    async def run_ipfs(self, command: str, **kwargs: Any) -> Any:
+        """Execute any registered ``ipfs.*`` command via the command executor."""
+        if command not in self.COMMANDS:
+            raise ValueError(command)
+        self._ensure_executor_and_tables()
+        if self._command_executor is not None:
+            res = await self._command_executor.execute_command(command, **kwargs)
+            if self._data_provider is not None and hasattr(
+                self._data_provider, "invalidate_cache"
+            ):
+                self._data_provider.invalidate_cache("ipfs_status")
+                self._data_provider.invalidate_cache("ipfs_content")
+                self._data_provider.invalidate_cache("ipfs_peers")
+            return res
+        return None
+
+    def _selected_cid(self) -> str:
+        primary = ""
         try:
-            status_panel = self.query_one("#status_panel", Static)
-            performance_metrics = self.query_one("#performance_metrics", Static)
-            content_table = self.query_one("#content_table", Static)
-            peers_table = self.query_one("#peers_table", Static)
-
-            # Get IPFS protocol instance
-            protocol = await self._get_ipfs_protocol()
-
-            # Build status panel
-            status_lines = [
-                "[bold]IPFS Protocol Status[/bold]\n",
-            ]
-
-            if protocol:
-                status_lines.append("Connection: [green]Connected[/green]")
-                status_lines.append(f"Protocol state: {protocol.state}")
-                status_lines.append(f"IPFS API URL: {protocol.ipfs_api_url}")
-                status_lines.append(f"Gateway URLs: {len(protocol.ipfs_gateway_urls)}")
-                status_lines.append(
-                    f"Connected: {'[green]Yes[/green]' if protocol._ipfs_connected else '[red]No[/red]'}"
-                )
-
-                # Get peer count
-                try:
-                    peers_dict = protocol.get_ipfs_peers()
-                    peer_count = len(peers_dict)
-                    status_lines.append(f"Connected peers: {peer_count}")
-                except Exception:
-                    status_lines.append("Connected peers: Unknown")
-
-                # Get content count
-                try:
-                    content_dict = protocol.get_ipfs_content()
-                    content_count = len(content_dict)
-                    pinned_count = len(protocol._pinned_cids)
-                    status_lines.append(f"Content items: {content_count}")
-                    status_lines.append(f"Pinned items: {pinned_count}")
-                except Exception:
-                    status_lines.append("Content items: Unknown")
-            else:
-                status_lines.append("Connection: [red]Not Available[/red]")
-                status_lines.append(
-                    "\n[yellow]IPFS protocol not active (session may not be running)[/yellow]"
-                )
-
-            status_panel.update(
-                Panel("\n".join(status_lines), title="IPFS Protocol Status")
-            )
-
-            # Build content table if protocol is available
-            if protocol:
-                try:
-                    content_dict = protocol.get_ipfs_content()
-
-                    if content_dict:
-                        table = Table(title="IPFS Content", expand=True)
-                        table.add_column("CID", style="cyan", ratio=3)
-                        table.add_column("Size", style="green", ratio=2)
-                        table.add_column("Pinned", style="yellow", ratio=1)
-                        table.add_column("Last Accessed", style="blue", ratio=2)
-
-                        # Sort by last accessed (most recent first)
-                        sorted_content = sorted(
-                            content_dict.items(),
-                            key=lambda x: x[1].last_accessed
-                            if hasattr(x[1], "last_accessed")
-                            else 0,
-                            reverse=True,
-                        )
-
-                        for cid, content in sorted_content[:20]:  # Show top 20
-                            is_pinned = cid in protocol._pinned_cids
-                            size_str = (
-                                f"{content.size:,} bytes"
-                                if hasattr(content, "size")
-                                else "Unknown"
-                            )
-                            last_access = (
-                                f"{content.last_accessed:.1f}s ago"
-                                if hasattr(content, "last_accessed")
-                                and content.last_accessed > 0
-                                else "Never"
-                            )
-                            table.add_row(
-                                cid[:40] + "..." if len(cid) > 40 else cid,
-                                size_str,
-                                "[green]Yes[/green]"
-                                if is_pinned
-                                else "[yellow]No[/yellow]",
-                                last_access,
-                            )
-
-                        content_table.update(Panel(table))
-                    else:
-                        content_table.update(
-                            Panel(
-                                "No IPFS content available.",
-                                title="IPFS Content",
-                                border_style="yellow",
-                            )
-                        )
-                except Exception as e:
-                    content_table.update(
-                        Panel(
-                            f"Error loading content: {e}",
-                            title="Error",
-                            border_style="red",
-                        )
-                    )
-
-                # Build peers table
-                try:
-                    peers_dict = protocol.get_ipfs_peers()
-
-                    if peers_dict:
-                        table = Table(title="IPFS Peers", expand=True)
-                        table.add_column("Peer ID", style="cyan", ratio=2)
-                        table.add_column("Multiaddr", style="green", ratio=3)
-                        table.add_column("Protocols", style="yellow", ratio=2)
-
-                        for peer_id, peer in list(peers_dict.items())[
-                            :20
-                        ]:  # Show top 20
-                            protocols_str = (
-                                ", ".join(peer.protocols) if peer.protocols else "None"
-                            )
-                            peer_id_short = (
-                                peer_id[:20] + "..." if len(peer_id) > 20 else peer_id
-                            )
-                            multiaddr_short = (
-                                peer.multiaddr[:40] + "..."
-                                if len(peer.multiaddr) > 40
-                                else peer.multiaddr
-                            )
-                            table.add_row(
-                                peer_id_short,
-                                multiaddr_short,
-                                protocols_str,
-                            )
-
-                        peers_table.update(Panel(table))
-                    else:
-                        peers_table.update(
-                            Panel(
-                                "No IPFS peers connected.",
-                                title="IPFS Peers",
-                                border_style="yellow",
-                            )
-                        )
-                except Exception as e:
-                    peers_table.update(
-                        Panel(
-                            f"Error loading peers: {e}",
-                            title="Error",
-                            border_style="red",
-                        )
-                    )
-            else:
-                content_table.update(
-                    Panel(
-                        "IPFS protocol not available. Enable it to view content.",
-                        title="IPFS Content",
-                        border_style="yellow",
-                    )
-                )
-                peers_table.update(
-                    Panel(
-                        "IPFS protocol not available. Enable it to view peers.",
-                        title="IPFS Peers",
-                        border_style="yellow",
-                    )
-                )
-                performance_metrics.update("")
-
-            # Refresh performance metrics
-            await self._refresh_ipfs_performance_metrics(performance_metrics, protocol)
-
-        except Exception as e:
-            status_panel = self.query_one("#status_panel", Static)
-            status_panel.update(
-                Panel(
-                    f"Error loading IPFS status: {e}",
-                    title="Error",
-                    border_style="red",
-                )
-            )
-
-    async def _refresh_ipfs_performance_metrics(
-        self, widget: Static, protocol: Optional[Any]
-    ) -> None:  # pragma: no cover
-        """Refresh IPFS performance metrics."""
-        try:
-            table = Table(
-                title="IPFS Performance Metrics",
-                expand=True,
-                show_header=False,
-                box=None,
-            )
-            table.add_column("Metric", style="cyan", ratio=1)
-            table.add_column("Value", style="green", ratio=2)
-
-            if protocol:
-                try:
-                    peers_dict = protocol.get_ipfs_peers()
-                    peer_count = len(peers_dict) if peers_dict else 0
-                    table.add_row("Connected Peers", str(peer_count))
-                except Exception:
-                    table.add_row("Connected Peers", "Unknown")
-
-                try:
-                    content_dict = protocol.get_ipfs_content()
-                    content_count = len(content_dict) if content_dict else 0
-                    pinned_count = (
-                        len(protocol._pinned_cids)
-                        if hasattr(protocol, "_pinned_cids")
-                        else 0
-                    )
-                    table.add_row("Content Items", str(content_count))
-                    table.add_row("Pinned Items", str(pinned_count))
-                except Exception:
-                    table.add_row("Content Items", "Unknown")
-
-                # Connection status
-                is_connected = getattr(protocol, "_ipfs_connected", False)
-                table.add_row(
-                    "Connection Status",
-                    "[green]Connected[/green]"
-                    if is_connected
-                    else "[red]Disconnected[/red]",
-                )
-            else:
-                table.add_row("Status", "[yellow]Protocol not available[/yellow]")
-
-            widget.update(Panel(table))
+            primary = self.query_one("#ipfs_primary_input", Input).value.strip()
         except Exception:
-            widget.update("")
-
-    async def _get_ipfs_protocol(self) -> Optional[Any]:  # pragma: no cover
-        """Get IPFS protocol instance from session."""
+            primary = ""
+        if primary:
+            return primary
         try:
-            from ccbt.protocols.base import ProtocolType
-            from ccbt.protocols.ipfs import IPFSProtocol
-
-            # Try to get from session's protocol manager
-            if hasattr(self.session, "protocol_manager"):
-                protocol_manager = self.session.protocol_manager
-                if protocol_manager:
-                    ipfs_protocol = protocol_manager.get_protocol(ProtocolType.IPFS)
-                    if isinstance(ipfs_protocol, IPFSProtocol):
-                        return ipfs_protocol
-
-            # Try to get from session's protocols list
-            protocols = getattr(self.session, "protocols", [])
-            if isinstance(protocols, list):
-                for protocol in protocols:
-                    if isinstance(protocol, IPFSProtocol):
-                        return protocol
-            elif isinstance(protocols, dict):
-                for protocol in protocols.values():
-                    if isinstance(protocol, IPFSProtocol):
-                        return protocol
-
-            return None
+            ctable = self.query_one("#ipfs_content_table", DataTable)
+            row = int(getattr(ctable, "cursor_row", 0) or 0)
+            if 0 <= row < len(self._content_cids_by_row):
+                return self._content_cids_by_row[row]
         except Exception:
-            return None
+            pass
+        return ""
 
-    async def action_add(self) -> None:  # pragma: no cover
-        """Add file to IPFS."""
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
-        # Show input dialog for file path
-        input_widget = Input(placeholder="Enter file path", id="ipfs_add_path")
-        self.mount(input_widget)
-        input_widget.focus()
+    def _selected_peer_id(self) -> str:
+        primary = ""
+        try:
+            primary = self.query_one("#ipfs_primary_input", Input).value.strip()
+        except Exception:
+            primary = ""
+        if primary:
+            return primary
+        try:
+            ptable = self.query_one("#ipfs_peers_table", DataTable)
+            row = int(getattr(ptable, "cursor_row", 0) or 0)
+            if 0 <= row < len(self._peer_ids_by_row):
+                return self._peer_ids_by_row[row]
+        except Exception:
+            pass
+        return ""
 
-    async def action_get(self) -> None:  # pragma: no cover
-        """Get content from IPFS by CID."""
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
-        # Show input dialog for CID
-        input_widget = Input(placeholder="Enter CID", id="ipfs_get_cid")
-        self.mount(input_widget)
-        input_widget.focus()
+    async def _refresh_data(self, **_overrides: Any) -> None:  # pragma: no cover
+        """Refresh IPFS status, content table, and peers table."""
+        self._ensure_executor_and_tables()
+        status_panel = self.query_one("#status_panel", Static)
+        feedback_panel = self.query_one("#ipfs_feedback", Static)
+        ctable = self.query_one("#ipfs_content_table", DataTable)
+        ptable = self.query_one("#ipfs_peers_table", DataTable)
 
-    async def action_pin(self) -> None:  # pragma: no cover
-        """Pin content in IPFS."""
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
-        # Show input dialog for CID
-        input_widget = Input(placeholder="Enter CID to pin", id="ipfs_pin_cid")
-        self.mount(input_widget)
-        input_widget.focus()
+        status_data: dict[str, Any] = {}
+        content_items: list[dict[str, Any]] = []
+        peers_items: list[dict[str, Any]] = []
 
-    async def action_unpin(self) -> None:  # pragma: no cover
-        """Unpin content from IPFS."""
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
-        # Show input dialog for CID
-        input_widget = Input(placeholder="Enter CID to unpin", id="ipfs_unpin_cid")
-        self.mount(input_widget)
-        input_widget.focus()
+        try:
+            if self._data_provider is not None and hasattr(
+                self._data_provider, "get_ipfs_status"
+            ):
+                status_data = await self._data_provider.get_ipfs_status()
+                content_items = await self._data_provider.list_ipfs_content()
+                peers_items = await self._data_provider.list_ipfs_peers()
+            if not status_data and self._command_executor is not None:
+                sres = await self._command_executor.execute_command("ipfs.status")
+                if getattr(sres, "success", False) and isinstance(sres.data, dict):
+                    status_data = sres.data
+                cres = await self._command_executor.execute_command("ipfs.list_content")
+                if getattr(cres, "success", False) and isinstance(cres.data, dict):
+                    content_items = list(cres.data.get("content", []))
+                pres = await self._command_executor.execute_command("ipfs.list_peers")
+                if getattr(pres, "success", False) and isinstance(pres.data, dict):
+                    peers_items = list(pres.data.get("peers", []))
+        except Exception as exc:
+            self._last_feedback = f"[red]Error refreshing IPFS data:[/red] {exc}"
 
-    async def action_refresh(self) -> None:  # pragma: no cover
+        enabled = bool(status_data.get("enabled", False))
+        mode = str(status_data.get("mode", "disconnected"))
+        daemon_conn = bool(status_data.get("daemon_connected", False))
+        gateways = status_data.get("gateway_urls", [])
+        gw_count = len(gateways) if isinstance(gateways, list) else 0
+        total_bytes = int(status_data.get("total_bytes", 0) or 0)
+
+        summary = Table.grid(expand=True)
+        summary.add_column(ratio=1)
+        summary.add_column(ratio=1)
+        summary.add_column(ratio=1)
+        summary.add_row(
+            f"State: {'[green]Active[/green]' if enabled else '[yellow]Disabled[/yellow]'} ({mode})",
+            f"Kubo RPC: {'[green]Connected[/green]' if daemon_conn else '[cyan]Embedded + Gateways[/cyan]' if enabled else '[dim]Off[/dim]'}",
+            f"API: {status_data.get('api_url', 'http://127.0.0.1:5001')}",
+        )
+        summary.add_row(
+            f"Content: [bold]{status_data.get('content_count', len(content_items))}[/bold] ({_human_bytes(total_bytes)})",
+            f"Pinned: [bold]{status_data.get('pinned_count', 0)}[/bold]",
+            f"Peers: [bold]{status_data.get('peer_count', len(peers_items))}[/bold] | Gateways: [bold]{gw_count}[/bold]",
+        )
+        status_panel.update(Panel(summary, title="IPFS Protocol & Content Store"))
+
+        ctable.clear()
+        self._content_cids_by_row = []
+        for item in content_items[:50]:
+            cid = str(item.get("cid", ""))
+            self._content_cids_by_row.append(cid)
+            cid_short = f"{cid[:22]}…{cid[-8:]}" if len(cid) > 34 else cid
+            name = str(item.get("name") or ("<dir>" if item.get("is_dir") else "<raw>"))
+            size_str = _human_bytes(int(item.get("size", 0) or 0))
+            blocks_str = str(item.get("blocks_count", 0))
+            pinned_str = "Yes" if item.get("pinned") else "No"
+            ctable.add_row(cid_short, name, size_str, blocks_str, pinned_str)
+
+        ptable.clear()
+        self._peer_ids_by_row = []
+        for peer in peers_items[:50]:
+            pid = str(peer.get("peer_id", ""))
+            self._peer_ids_by_row.append(pid)
+            pid_short = f"{pid[:16]}…" if len(pid) > 18 else pid
+            maddr = str(peer.get("multiaddr", ""))
+            maddr_short = f"{maddr[:28]}…" if len(maddr) > 30 else maddr
+            tx = _human_bytes(
+                int(peer.get("bytes_sent", 0) or 0)
+                + int(peer.get("bytes_received", 0) or 0)
+            )
+            ptable.add_row(pid_short, maddr_short, tx)
+
+        feedback_panel.update(Panel(self._last_feedback, title="IPFS Output"))
+
+    def _record_result(self, label: str, res: Any) -> None:
+        if res is None:
+            self._last_feedback = f"[yellow]{label}:[/yellow] No executor available"
+        elif getattr(res, "success", False):
+            snippet = json.dumps(getattr(res, "data", {}), default=str)[:260]
+            self._last_feedback = f"[green]OK[/green] {label}: {snippet}"
+        else:
+            self._last_feedback = (
+                f"[red]FAILED[/red] {label}: {getattr(res, 'error', 'unknown error')}"
+            )
+
+    async def action_refresh(self) -> None:
         """Refresh IPFS status, content, and peers."""
         await self._refresh_data()
 
-    async def on_input_submitted(self, message: Input.Submitted) -> None:  # type: ignore[override]  # pragma: no cover
-        """Handle input submissions for IPFS commands."""
-        if not hasattr(self, "_command_executor") or self._command_executor is None:
-            self._command_executor = CommandExecutor(self.session)
+    async def action_enable_ipfs(self) -> None:
+        """Enable IPFS protocol."""
+        res = await self.run_ipfs("ipfs.enable", probe_daemon=True)
+        self._record_result("ipfs.enable", res)
+        await self._refresh_data()
 
-        input_id = message.input.id
-        value = message.value.strip()
-        message.input.display = False
+    async def action_disable_ipfs(self) -> None:
+        """Disable IPFS protocol."""
+        res = await self.run_ipfs("ipfs.disable")
+        self._record_result("ipfs.disable", res)
+        await self._refresh_data()
 
-        if input_id == "ipfs_add_path":
-            if value:
-                success, msg, _ = await self._command_executor.execute_click_command(
-                    f"ipfs-add {value}"
-                )
-                if self.statusbar:
-                    if success:
-                        self.statusbar.update(
-                            Panel(
-                                f"File added to IPFS: {msg}",
-                                title="Success",
-                                border_style="green",
-                            )
-                        )
-                    else:
-                        self.statusbar.update(
-                            Panel(
-                                f"Failed to add file: {msg}",
-                                title="Error",
-                                border_style="red",
-                            )
-                        )
-                await self._refresh_data()
+    async def action_add(self) -> None:
+        """Add file or directory from primary input."""
+        primary = ""
+        secondary = ""
+        try:
+            primary = self.query_one("#ipfs_primary_input", Input).value.strip()
+            secondary = self.query_one("#ipfs_secondary_input", Input).value.strip()
+        except Exception:
+            pass
+        if not primary:
+            self._last_feedback = "[yellow]Enter a file or directory path in the first input box, then press Add.[/yellow]"
+            await self._refresh_data()
+            return
+        extra = {}
+        if secondary:
+            try:
+                extra = parse_domain_kwargs(secondary)
+            except ValueError:
+                extra = {}
+        pin = bool(extra.get("pin", False))
+        res = await self.run_ipfs("ipfs.add", path=primary, pin=pin)
+        self._record_result("ipfs.add", res)
+        await self._refresh_data()
 
-        elif input_id == "ipfs_get_cid":
-            if value:
-                success, msg, _ = await self._command_executor.execute_click_command(
-                    f"ipfs-get {value}"
-                )
-                if self.statusbar:
-                    if success:
-                        self.statusbar.update(
-                            Panel(
-                                f"Content retrieved: {msg}",
-                                title="Success",
-                                border_style="green",
-                            )
-                        )
-                    else:
-                        self.statusbar.update(
-                            Panel(
-                                f"Failed to get content: {msg}",
-                                title="Error",
-                                border_style="red",
-                            )
-                        )
+    async def action_get(self) -> None:
+        """Retrieve CID or ipfs:// URI (optionally saving to secondary input path)."""
+        cid = self._selected_cid()
+        if not cid:
+            self._last_feedback = "[yellow]Select a content row or enter a CID / ipfs:// URI first.[/yellow]"
+            await self._refresh_data()
+            return
+        out_path: Optional[str] = None
+        try:
+            sec = self.query_one("#ipfs_secondary_input", Input).value.strip()
+            if sec and "=" not in sec:
+                out_path = sec
+            elif sec:
+                parsed = parse_domain_kwargs(sec)
+                out_path = parsed.get("output_path") or parsed.get("output")
+        except Exception:
+            out_path = None
+        res = await self.run_ipfs("ipfs.get", cid=cid, output_path=out_path)
+        self._record_result("ipfs.get", res)
+        await self._refresh_data()
 
-        elif input_id == "ipfs_pin_cid":
-            if value:
-                success, msg, _ = await self._command_executor.execute_click_command(
-                    f"ipfs-pin {value}"
-                )
-                if self.statusbar:
-                    if success:
-                        self.statusbar.update(
-                            Panel(
-                                f"Content pinned: {msg}",
-                                title="Success",
-                                border_style="green",
-                            )
-                        )
-                    else:
-                        self.statusbar.update(
-                            Panel(
-                                f"Failed to pin content: {msg}",
-                                title="Error",
-                                border_style="red",
-                            )
-                        )
-                await self._refresh_data()
+    async def action_pin(self) -> None:
+        """Pin selected or entered CID."""
+        cid = self._selected_cid()
+        if not cid:
+            self._last_feedback = "[yellow]Select or enter a CID to pin.[/yellow]"
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs("ipfs.pin", cid=cid)
+        self._record_result("ipfs.pin", res)
+        await self._refresh_data()
 
-        elif input_id == "ipfs_unpin_cid":
-            if value:
-                success, msg, _ = await self._command_executor.execute_click_command(
-                    f"ipfs-unpin {value}"
-                )
-                if self.statusbar:
-                    if success:
-                        self.statusbar.update(
-                            Panel(
-                                f"Content unpinned: {msg}",
-                                title="Success",
-                                border_style="green",
-                            )
-                        )
-                    else:
-                        self.statusbar.update(
-                            Panel(
-                                f"Failed to unpin content: {msg}",
-                                title="Error",
-                                border_style="red",
-                            )
-                        )
-                await self._refresh_data()
+    async def action_unpin(self) -> None:
+        """Unpin selected or entered CID."""
+        cid = self._selected_cid()
+        if not cid:
+            self._last_feedback = "[yellow]Select or enter a CID to unpin.[/yellow]"
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs("ipfs.unpin", cid=cid)
+        self._record_result("ipfs.unpin", res)
+        await self._refresh_data()
+
+    async def action_find_providers(self) -> None:
+        """Query DHT providers for selected or entered CID."""
+        cid = self._selected_cid()
+        if not cid:
+            self._last_feedback = (
+                "[yellow]Select or enter a CID to find providers.[/yellow]"
+            )
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs("ipfs.find_providers", cid=cid)
+        self._record_result("ipfs.find_providers", res)
+        await self._refresh_data()
+
+    async def action_connect_peer(self) -> None:
+        """Connect to multiaddr entered in primary input."""
+        maddr = ""
+        try:
+            maddr = self.query_one("#ipfs_primary_input", Input).value.strip()
+        except Exception:
+            maddr = ""
+        if not maddr:
+            self._last_feedback = "[yellow]Enter a peer multiaddr (e.g. /ip4/1.2.3.4/tcp/4001/p2p/...) first.[/yellow]"
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs("ipfs.connect_peer", multiaddr=maddr)
+        self._record_result("ipfs.connect_peer", res)
+        await self._refresh_data()
+
+    async def action_disconnect_peer(self) -> None:
+        """Disconnect selected or entered peer ID."""
+        pid = self._selected_peer_id()
+        if not pid:
+            self._last_feedback = (
+                "[yellow]Select a peer row or enter a peer_id to disconnect.[/yellow]"
+            )
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs("ipfs.disconnect_peer", peer_id=pid)
+        self._record_result("ipfs.disconnect_peer", res)
+        await self._refresh_data()
+
+    async def _action_gateway(self, cmd: str) -> None:
+        gw = ""
+        try:
+            gw = self.query_one("#ipfs_primary_input", Input).value.strip()
+        except Exception:
+            gw = ""
+        if not gw:
+            self._last_feedback = (
+                "[yellow]Enter an HTTP(S) gateway URL in the first input box.[/yellow]"
+            )
+            await self._refresh_data()
+            return
+        res = await self.run_ipfs(cmd, gateway_url=gw)
+        self._record_result(cmd, res)
+        await self._refresh_data()
+
+    async def _action_stats(self) -> None:
+        cid = self._selected_cid()
+        res = await self.run_ipfs(
+            "ipfs.stats", cid=cid or None, all_stats=not bool(cid)
+        )
+        self._record_result("ipfs.stats", res)
+        await self._refresh_data()
 
     async def on_button_pressed(self, event: Any) -> None:  # pragma: no cover
-        """Handle button presses."""
-        if event.button.id == "add":
+        """Handle button presses on the IPFS management bar."""
+        bid = getattr(getattr(event, "button", None), "id", "")
+        if bid == "enable":
+            await self.action_enable_ipfs()
+        elif bid == "disable":
+            await self.action_disable_ipfs()
+        elif bid == "add":
             await self.action_add()
-        elif event.button.id == "get":
+        elif bid == "get":
             await self.action_get()
-        elif event.button.id == "pin":
+        elif bid == "pin":
             await self.action_pin()
-        elif event.button.id == "unpin":
+        elif bid == "unpin":
             await self.action_unpin()
-        elif event.button.id == "refresh":
+        elif bid == "providers":
+            await self.action_find_providers()
+        elif bid == "connect_peer":
+            await self.action_connect_peer()
+        elif bid == "disconnect_peer":
+            await self.action_disconnect_peer()
+        elif bid == "add_gw":
+            await self._action_gateway("ipfs.add_gateway")
+        elif bid == "rm_gw":
+            await self._action_gateway("ipfs.remove_gateway")
+        elif bid == "stats":
+            await self._action_stats()
+        elif bid == "refresh":
             await self.action_refresh()
-

@@ -78,6 +78,11 @@ WEBSOCKET_EVENT_SUBSCRIPTIONS = (
     EventType.XET_SYNC_PROGRESS,
     EventType.XET_SYNC_ERROR,
     EventType.XET_METADATA_READY,
+    EventType.IPFS_CONTENT_ADDED,
+    EventType.IPFS_CONTENT_RETRIEVED,
+    EventType.IPFS_CONTENT_PINNED,
+    EventType.IPFS_CONTENT_UNPINNED,
+    EventType.IPFS_PEER_DISCOVERED,
 )
 
 
@@ -102,6 +107,7 @@ class DaemonInterfaceAdapter:
         # CRITICAL: Use executor pattern for all command-based operations
         # This ensures consistency with CLI and proper routing through ExecutorManager
         from ccbt.executor.manager import ExecutorManager
+
         executor_manager = ExecutorManager.get_instance()
         self._executor = executor_manager.get_executor(ipc_client=ipc_client)
         self._executor_adapter = self._executor.adapter  # Get the DaemonSessionAdapter
@@ -121,7 +127,9 @@ class DaemonInterfaceAdapter:
         # WebSocket subscription
         self._websocket_task: Optional[asyncio.Task] = None
         self._peers_update_task: Optional[asyncio.Task] = None
-        self._event_callbacks: dict[EventType, list[Callable[[dict[str, Any]], None]]] = {}
+        self._event_callbacks: dict[
+            EventType, list[Callable[[dict[str, Any]], None]]
+        ] = {}
         self._websocket_connected = False
         # CRITICAL: Track the event loop that start() bound the WebSocket tasks to.
         # If a previous start() ran on a throwaway asyncio.run() loop that has since
@@ -132,7 +140,9 @@ class DaemonInterfaceAdapter:
         self._start_loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Widget event callbacks - widgets that want to receive real-time updates
-        self._widget_callbacks: list[Any] = []  # List of widget instances with event handler methods
+        self._widget_callbacks: list[
+            Any
+        ] = []  # List of widget instances with event handler methods
 
         # List-based adapter listeners (R4 fix). The legacy single-slot `on_*`
         # callbacks below are kept for backward compatibility with direct
@@ -159,6 +169,7 @@ class DaemonInterfaceAdapter:
         self.on_xet_folder_added: Optional[Callable[[str, str], None]] = None
         self.on_xet_folder_removed: Optional[Callable[[str], None]] = None
         self.on_xet_event: Optional[Callable[[dict[str, Any]], None]] = None
+        self.on_ipfs_event: Optional[Callable[[dict[str, Any]], None]] = None
 
         # Properties matching AsyncSessionManager
         self.torrents: dict[bytes, Any] = {}  # Will be populated from cached status
@@ -178,9 +189,7 @@ class DaemonInterfaceAdapter:
         """Return the full websocket subscription set."""
         return list(WEBSOCKET_EVENT_SUBSCRIPTIONS)
 
-    def add_adapter_listener(
-        self, name: str, callback: Callable[..., Any]
-    ) -> None:
+    def add_adapter_listener(self, name: str, callback: Callable[..., Any]) -> None:
         """Register an additional listener for an adapter callback slot.
 
         R4 fix: the adapter's ``on_*`` attributes (on_global_stats,
@@ -203,9 +212,7 @@ class DaemonInterfaceAdapter:
         """
         self._adapter_listeners.setdefault(name, []).append(callback)
 
-    def remove_adapter_listener(
-        self, name: str, callback: Callable[..., Any]
-    ) -> None:
+    def remove_adapter_listener(self, name: str, callback: Callable[..., Any]) -> None:
         """Remove a previously-registered list listener.
 
         Args:
@@ -305,11 +312,17 @@ class DaemonInterfaceAdapter:
         """
         # If we are already started on this very loop, do not double-connect.
         if self._is_started_on_current_loop():
-            self.logger.debug("Daemon interface adapter already started on this loop, skipping")
+            self.logger.debug(
+                "Daemon interface adapter already started on this loop, skipping"
+            )
             return
 
         # If started on a stale/different loop, tear down those resources first.
-        if self._start_loop is not None or self._websocket_task is not None or self._peers_update_task is not None:
+        if (
+            self._start_loop is not None
+            or self._websocket_task is not None
+            or self._peers_update_task is not None
+        ):
             self.logger.info(
                 "Restarting daemon interface adapter on a new event loop (previous loop=%s, closed=%s)",
                 self._start_loop,
@@ -320,11 +333,9 @@ class DaemonInterfaceAdapter:
 
         max_retries = 3
         retry_delay = 1.0
-        use_websocket = (
-            sys.platform != "win32"
-            or os.environ.get("CCBT_DASHBOARD_WEBSOCKET", "").lower()
-            in ("1", "true", "yes")
-        )
+        use_websocket = sys.platform != "win32" or os.environ.get(
+            "CCBT_DASHBOARD_WEBSOCKET", ""
+        ).lower() in ("1", "true", "yes")
 
         for attempt in range(max_retries):
             try:
@@ -338,9 +349,7 @@ class DaemonInterfaceAdapter:
                         )
                         await asyncio.sleep(retry_delay)
                         continue
-                    message = (
-                        f"Daemon is not running or not accessible after {max_retries} attempts"
-                    )
+                    message = f"Daemon is not running or not accessible after {max_retries} attempts"
                     raise RuntimeError(message)
 
                 if not use_websocket:
@@ -377,10 +386,14 @@ class DaemonInterfaceAdapter:
                     #   PIECE_* / PROGRESS_*   -> graph widgets & piece metrics.
 
                     # Start event receive loop (our own, not IPC client's)
-                    self._websocket_task = asyncio.create_task(self._websocket_event_loop())
+                    self._websocket_task = asyncio.create_task(
+                        self._websocket_event_loop()
+                    )
 
                     # Start background task to update peers cache periodically
-                    self._peers_update_task = asyncio.create_task(self._peers_update_loop())
+                    self._peers_update_task = asyncio.create_task(
+                        self._peers_update_loop()
+                    )
 
                     # Record the loop we bound to so _is_started_on_current_loop()
                     # can detect a future dead-loop situation.
@@ -388,7 +401,9 @@ class DaemonInterfaceAdapter:
 
                     self.logger.info("WebSocket connected and subscribed to events")
                 else:
-                    self.logger.warning("Failed to connect WebSocket, will use polling only")
+                    self.logger.warning(
+                        "Failed to connect WebSocket, will use polling only"
+                    )
 
                 # Initial status fetch (if WebSocket failed we still need cache)
                 if not self._websocket_connected:
@@ -406,12 +421,15 @@ class DaemonInterfaceAdapter:
                         "Failed to start daemon interface adapter (attempt %d/%d): %s, retrying...",
                         attempt + 1,
                         max_retries,
-                        e
+                        e,
                     )
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2.0, 5.0)  # Exponential backoff
                 else:
-                    self.logger.exception("Failed to start daemon interface adapter after %d attempts", max_retries)
+                    self.logger.exception(
+                        "Failed to start daemon interface adapter after %d attempts",
+                        max_retries,
+                    )
                     raise
 
     async def stop(self) -> None:
@@ -456,7 +474,9 @@ class DaemonInterfaceAdapter:
             try:
                 # Note: Use batch receiving for better efficiency - process multiple events at once
                 # This reduces latency and improves throughput for high-frequency events
-                events = await self._client.receive_events_batch(timeout=0.3, max_events=20)
+                events = await self._client.receive_events_batch(
+                    timeout=0.3, max_events=20
+                )
                 if events:
                     # Process all events in the batch
                     for event in events:
@@ -471,7 +491,11 @@ class DaemonInterfaceAdapter:
                 break
             except Exception as e:
                 consecutive_failures += 1
-                self.logger.debug("Error in WebSocket event loop (failure %d): %s", consecutive_failures, e)
+                self.logger.debug(
+                    "Error in WebSocket event loop (failure %d): %s",
+                    consecutive_failures,
+                    e,
+                )
 
                 # Try to reconnect with exponential backoff
                 await asyncio.sleep(reconnect_delay)
@@ -481,7 +505,9 @@ class DaemonInterfaceAdapter:
                     try:
                         # Verify daemon is still running
                         if not await self._client.is_daemon_running():
-                            self.logger.warning("Daemon is not running, cannot reconnect WebSocket")
+                            self.logger.warning(
+                                "Daemon is not running, cannot reconnect WebSocket"
+                            )
                             self._websocket_connected = False
                             break
 
@@ -501,20 +527,30 @@ class DaemonInterfaceAdapter:
                             consecutive_failures = 0
                             reconnect_delay = 1.0
                         else:
-                            self.logger.warning("Failed to reconnect WebSocket, will retry in %.1fs", reconnect_delay)
+                            self.logger.warning(
+                                "Failed to reconnect WebSocket, will retry in %.1fs",
+                                reconnect_delay,
+                            )
                     except Exception as reconnect_error:
-                        self.logger.warning("Error reconnecting WebSocket: %s", reconnect_error)
+                        self.logger.warning(
+                            "Error reconnecting WebSocket: %s", reconnect_error
+                        )
 
                         # If too many consecutive failures, mark as disconnected
                         if consecutive_failures >= 10:
-                            self.logger.error("Too many WebSocket reconnection failures, giving up")
+                            self.logger.error(
+                                "Too many WebSocket reconnection failures, giving up"
+                            )
                             self._websocket_connected = False
                             break
 
     async def _handle_websocket_event(self, event: WebSocketEvent) -> None:
         """Handle WebSocket event and update cache."""
         try:
-            async def _dispatch(callback: Optional[Callable[..., Any]], *args: Any) -> None:
+
+            async def _dispatch(
+                callback: Optional[Callable[..., Any]], *args: Any
+            ) -> None:
                 """Invoke optional callback, awaiting if it returns coroutine."""
                 if not callback:
                     return
@@ -523,7 +559,11 @@ class DaemonInterfaceAdapter:
                     if asyncio.iscoroutine(result):
                         await result
                 except Exception as cb_error:
-                    self.logger.debug("Error in adapter callback %s: %s", getattr(callback, "__name__", "?"), cb_error)
+                    self.logger.debug(
+                        "Error in adapter callback %s: %s",
+                        getattr(callback, "__name__", "?"),
+                        cb_error,
+                    )
 
             def _event_payload() -> dict[str, Any]:
                 """Build a consistent event payload for UI consumers."""
@@ -588,7 +628,9 @@ class DaemonInterfaceAdapter:
                 if info_hash_hex:
                     try:
                         info_hash = bytes.fromhex(info_hash_hex)
-                        await self._dispatch_listeners("on_torrent_added", info_hash, name)
+                        await self._dispatch_listeners(
+                            "on_torrent_added", info_hash, name
+                        )
                     except ValueError:
                         pass
                 await self._refresh_cache()
@@ -621,7 +663,9 @@ class DaemonInterfaceAdapter:
                 if info_hash_hex:
                     try:
                         info_hash = bytes.fromhex(info_hash_hex)
-                        await self._dispatch_listeners("on_torrent_complete", info_hash, name)
+                        await self._dispatch_listeners(
+                            "on_torrent_complete", info_hash, name
+                        )
                     except ValueError:
                         pass
                 await self._refresh_cache()
@@ -652,7 +696,9 @@ class DaemonInterfaceAdapter:
                 folder_path = event.data.get("folder_path", "")
                 if folder_key and self.on_xet_folder_added:
                     await _dispatch(self.on_xet_folder_added, folder_key, folder_path)
-                await self._dispatch_listeners("on_xet_folder_added", folder_key, folder_path)
+                await self._dispatch_listeners(
+                    "on_xet_folder_added", folder_key, folder_path
+                )
                 await self._refresh_xet_folders_cache()
                 await _dispatch(self.on_xet_event, _event_payload())
                 await self._dispatch_listeners("on_xet_event", _event_payload())
@@ -675,6 +721,16 @@ class DaemonInterfaceAdapter:
                 await self._refresh_xet_folders_cache()
                 await _dispatch(self.on_xet_event, _event_payload())
                 await self._dispatch_listeners("on_xet_event", _event_payload())
+
+            elif event.type in (
+                EventType.IPFS_CONTENT_ADDED,
+                EventType.IPFS_CONTENT_RETRIEVED,
+                EventType.IPFS_CONTENT_PINNED,
+                EventType.IPFS_CONTENT_UNPINNED,
+                EventType.IPFS_PEER_DISCOVERED,
+            ):
+                await _dispatch(self.on_ipfs_event, _event_payload())
+                await self._dispatch_listeners("on_ipfs_event", _event_payload())
 
             elif event.type in (
                 EventType.MEDIA_STREAM_STARTED,
@@ -702,7 +758,11 @@ class DaemonInterfaceAdapter:
                 EventType.METADATA_FETCH_FAILED,
             ]:
                 # Metadata fetch events - just log for now, could trigger UI updates
-                self.logger.debug("Metadata fetch event: %s for %s", event.type, event.data.get("info_hash", ""))
+                self.logger.debug(
+                    "Metadata fetch event: %s for %s",
+                    event.type,
+                    event.data.get("info_hash", ""),
+                )
                 await _dispatch(self.on_metadata_event, _event_payload())
                 await self._dispatch_listeners("on_metadata_event", _event_payload())
 
@@ -823,7 +883,9 @@ class DaemonInterfaceAdapter:
                     self.on_torrent_list_delta,
                     _event_payload(),
                 )
-                await self._dispatch_listeners("on_torrent_list_delta", _event_payload())
+                await self._dispatch_listeners(
+                    "on_torrent_list_delta", _event_payload()
+                )
 
             # Call registered callbacks
             if event.type in self._event_callbacks:
@@ -843,7 +905,9 @@ class DaemonInterfaceAdapter:
                 timeout=20.0,
             )
             gs = _normalize_global_stats_read_model(
-                response.global_stats if isinstance(response.global_stats, dict) else {},
+                response.global_stats
+                if isinstance(response.global_stats, dict)
+                else {},
             )
             torrents_normalized = [
                 _normalize_torrent_read_model(
@@ -893,8 +957,10 @@ class DaemonInterfaceAdapter:
                         info_hash = bytes.fromhex(info_hash_hex)
                         self.torrents[info_hash] = torrent_status  # Store status object
 
-                        self._cached_torrents[info_hash_hex] = _normalize_torrent_read_model(
-                            torrent_status.model_dump(),
+                        self._cached_torrents[info_hash_hex] = (
+                            _normalize_torrent_read_model(
+                                torrent_status.model_dump(),
+                            )
                         )
                     except ValueError:
                         continue
@@ -925,7 +991,9 @@ class DaemonInterfaceAdapter:
         """Get status of a specific torrent."""
         try:
             # CRITICAL: Use executor adapter (consistent with CLI)
-            torrent_status = await self._executor_adapter.get_torrent_status(info_hash_hex)
+            torrent_status = await self._executor_adapter.get_torrent_status(
+                info_hash_hex
+            )
             if not torrent_status:
                 return None
 
@@ -945,7 +1013,9 @@ class DaemonInterfaceAdapter:
             if isinstance(path, dict):
                 # For dict, we need to save it as a temp file or use a different approach
                 # For now, raise error - this case is less common
-                raise ValueError("Adding torrent from dict not supported via daemon IPC")
+                raise ValueError(
+                    "Adding torrent from dict not supported via daemon IPC"
+                )
 
             # CRITICAL: Use executor for all operations (consistent with CLI)
             result = await self._executor.execute(
@@ -1048,7 +1118,9 @@ class DaemonInterfaceAdapter:
         try:
             return await self._executor_adapter.get_peers_for_torrent(info_hash_hex)
         except Exception as e:
-            self.logger.debug("Error getting peers for torrent %s: %s", info_hash_hex[:8], e)
+            self.logger.debug(
+                "Error getting peers for torrent %s: %s", info_hash_hex[:8], e
+            )
             return []
 
     # XET folder methods (matching AsyncSessionManager interface)
@@ -1066,6 +1138,7 @@ class DaemonInterfaceAdapter:
         try:
             # Get adapter from executor
             from ccbt.executor.manager import ExecutorManager
+
             executor_manager = ExecutorManager.get_instance()
             executor = executor_manager.get_executor(session_manager=self)
 
@@ -1102,6 +1175,7 @@ class DaemonInterfaceAdapter:
         """Get raw metadata bytes for a registered XET folder via executor."""
         try:
             from ccbt.executor.manager import ExecutorManager
+
             executor_manager = ExecutorManager.get_instance()
             executor = executor_manager.get_executor(session_manager=self)
             result = await executor.execute(
@@ -1120,6 +1194,7 @@ class DaemonInterfaceAdapter:
         try:
             # Get adapter from executor
             from ccbt.executor.manager import ExecutorManager
+
             executor_manager = ExecutorManager.get_instance()
             executor = executor_manager.get_executor(session_manager=self)
 
@@ -1163,6 +1238,7 @@ class DaemonInterfaceAdapter:
         try:
             # Get adapter from executor
             from ccbt.executor.manager import ExecutorManager
+
             executor_manager = ExecutorManager.get_instance()
             executor = executor_manager.get_executor(session_manager=self)
 
@@ -1203,6 +1279,7 @@ class DaemonInterfaceAdapter:
         try:
             # Get adapter from executor
             from ccbt.executor.manager import ExecutorManager
+
             executor_manager = ExecutorManager.get_instance()
             executor = executor_manager.get_executor(session_manager=self)
 
@@ -1212,8 +1289,7 @@ class DaemonInterfaceAdapter:
                 folders = result.data.get("folders", [])
                 async with self._cache_lock:
                     self.xet_folders = {
-                        folder.get("folder_key"): folder
-                        for folder in folders
+                        folder.get("folder_key"): folder for folder in folders
                     }
         except Exception as e:
             self.logger.debug("Error refreshing XET folders cache: %s", e)
@@ -1255,7 +1331,11 @@ class DaemonInterfaceAdapter:
         """Reload configuration."""
         try:
             # CRITICAL: Use executor for all operations (consistent with CLI)
-            config_dict = new_config.model_dump(mode="json") if hasattr(new_config, "model_dump") else new_config
+            config_dict = (
+                new_config.model_dump(mode="json")
+                if hasattr(new_config, "model_dump")
+                else new_config
+            )
             result = await self._executor.execute(
                 "config.update",
                 config_dict=config_dict,
@@ -1279,6 +1359,7 @@ class DaemonInterfaceAdapter:
             peers_data, timestamp = self._cached_peers
             # Return cached data if less than 3 seconds old
             import time
+
             if time.time() - timestamp < 3.0:
                 return peers_data
         return []
@@ -1298,7 +1379,9 @@ class DaemonInterfaceAdapter:
                 if not info_hash_hex:
                     continue
                 try:
-                    peer_list = await self._executor_adapter.get_peers_for_torrent(info_hash_hex)
+                    peer_list = await self._executor_adapter.get_peers_for_torrent(
+                        info_hash_hex
+                    )
                     if not isinstance(peer_list, list):
                         continue
                     for peer_info in peer_list:
@@ -1309,19 +1392,26 @@ class DaemonInterfaceAdapter:
                         peer_key = (ip, port)
                         if peer_key not in seen_peers:
                             seen_peers.add(peer_key)
-                            all_peers.append({
-                                "ip": ip,
-                                "port": port,
-                                "download_rate": peer_info.get("download_rate", 0.0),
-                                "upload_rate": peer_info.get("upload_rate", 0.0),
-                                "choked": peer_info.get("choked", False),
-                                "client": peer_info.get("client"),
-                            })
+                            all_peers.append(
+                                {
+                                    "ip": ip,
+                                    "port": port,
+                                    "download_rate": peer_info.get(
+                                        "download_rate", 0.0
+                                    ),
+                                    "upload_rate": peer_info.get("upload_rate", 0.0),
+                                    "choked": peer_info.get("choked", False),
+                                    "client": peer_info.get("client"),
+                                }
+                            )
                 except Exception as e:
-                    self.logger.debug("Error getting peers for torrent %s: %s", info_hash_hex, e)
+                    self.logger.debug(
+                        "Error getting peers for torrent %s: %s", info_hash_hex, e
+                    )
 
             # Cache the results
             import time
+
             self._cached_peers = (all_peers, time.time())
         except Exception as e:
             self.logger.debug("Error updating peers cache: %s", e)
@@ -1346,14 +1436,15 @@ class DaemonInterfaceAdapter:
 
     def parse_magnet_link(self, magnet_uri: str) -> Optional[dict[str, Any]]:
         """Parse magnet link and return torrent data.
-        
+
         Args:
             magnet_uri: Magnet URI string
-            
+
         Returns:
             Dictionary with minimal torrent data or None if parsing fails
         """
         from ccbt.session.torrent_utils import parse_magnet_link as parse_magnet
+
         return parse_magnet(magnet_uri, logger=self.logger)
 
     # Additional helper methods
@@ -1382,63 +1473,94 @@ class DaemonInterfaceAdapter:
 
     def register_widget(self, widget: Any) -> None:
         """Register a widget to receive event-driven updates.
-        
+
         Args:
             widget: Widget instance that has on_piece_event, on_progress_event, and/or on_peer_event methods
         """
         if widget not in self._widget_callbacks:
             self._widget_callbacks.append(widget)
-            logger.debug("Registered widget %s for event-driven updates", type(widget).__name__)
+            logger.debug(
+                "Registered widget %s for event-driven updates", type(widget).__name__
+            )
 
     def unregister_widget(self, widget: Any) -> None:
         """Unregister a widget from event-driven updates.
-        
+
         Args:
             widget: Widget instance to unregister
         """
         try:
             self._widget_callbacks.remove(widget)
-            logger.debug("Unregistered widget %s from event-driven updates", type(widget).__name__)
+            logger.debug(
+                "Unregistered widget %s from event-driven updates",
+                type(widget).__name__,
+            )
         except ValueError:
             pass
 
-    def _notify_widgets_piece_event(self, event_type: str, event_data: dict[str, Any]) -> None:
+    def _notify_widgets_piece_event(
+        self, event_type: str, event_data: dict[str, Any]
+    ) -> None:
         """Notify all registered widgets about a piece event."""
         for widget in self._widget_callbacks:
             try:
                 if hasattr(widget, "on_piece_event"):
                     widget.on_piece_event(event_type, event_data)
             except Exception as e:
-                logger.debug("Error notifying widget %s about piece event: %s", type(widget).__name__, e)
+                logger.debug(
+                    "Error notifying widget %s about piece event: %s",
+                    type(widget).__name__,
+                    e,
+                )
 
-    def _notify_widgets_progress_event(self, event_type: str, event_data: dict[str, Any]) -> None:
+    def _notify_widgets_progress_event(
+        self, event_type: str, event_data: dict[str, Any]
+    ) -> None:
         """Notify all registered widgets about a progress event."""
         for widget in self._widget_callbacks:
             try:
                 if hasattr(widget, "on_progress_event"):
                     widget.on_progress_event(event_type, event_data)
             except Exception as e:
-                logger.debug("Error notifying widget %s about progress event: %s", type(widget).__name__, e)
+                logger.debug(
+                    "Error notifying widget %s about progress event: %s",
+                    type(widget).__name__,
+                    e,
+                )
 
-    def _notify_widgets_peer_event(self, event_type: str, event_data: dict[str, Any]) -> None:
+    def _notify_widgets_peer_event(
+        self, event_type: str, event_data: dict[str, Any]
+    ) -> None:
         """Notify all registered widgets about a peer event."""
         for widget in self._widget_callbacks:
             try:
                 if hasattr(widget, "on_peer_event"):
                     widget.on_peer_event(event_type, event_data)
             except Exception as e:
-                logger.debug("Error notifying widget %s about peer event: %s", type(widget).__name__, e)
+                logger.debug(
+                    "Error notifying widget %s about peer event: %s",
+                    type(widget).__name__,
+                    e,
+                )
 
-    def _notify_widgets_tracker_event(self, event_type: str, event_data: dict[str, Any]) -> None:
+    def _notify_widgets_tracker_event(
+        self, event_type: str, event_data: dict[str, Any]
+    ) -> None:
         """Notify all registered widgets about a tracker event."""
         for widget in self._widget_callbacks:
             try:
                 if hasattr(widget, "on_tracker_event"):
                     widget.on_tracker_event(event_type, event_data)
             except Exception as e:
-                logger.debug("Error notifying widget %s about tracker event: %s", type(widget).__name__, e)
+                logger.debug(
+                    "Error notifying widget %s about tracker event: %s",
+                    type(widget).__name__,
+                    e,
+                )
 
-    def _notify_widgets_media_event(self, event_type: str, event_data: dict[str, Any]) -> None:
+    def _notify_widgets_media_event(
+        self, event_type: str, event_data: dict[str, Any]
+    ) -> None:
         """Notify all registered widgets about a media-stream event."""
         for widget in self._widget_callbacks:
             try:

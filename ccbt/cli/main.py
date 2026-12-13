@@ -33,6 +33,7 @@ from ccbt.cli.cli_option_sets import (
 from ccbt.cli.config_commands import config as config_group
 from ccbt.cli.create_torrent import create_torrent
 from ccbt.cli.daemon_commands import daemon as daemon_group
+from ccbt.cli.diagnose_commands import diagnose as diagnose_cmd
 from ccbt.cli.downloads import (
     run_magnet_file_selection_step,
     start_basic_magnet_download,
@@ -58,6 +59,37 @@ try:
 except ImportError:
     cas_group = None  # type: ignore[assignment, misc]
     hub_group = None  # type: ignore[assignment, misc]
+
+try:
+    from ccbt.cli.xet_commands import xet as xet_group
+except ImportError:
+    xet_group = None  # type: ignore[assignment, misc]
+
+try:
+    from ccbt.cli.msg_commands import msg_group
+except ImportError:
+    msg_group = None  # type: ignore[assignment, misc]
+
+try:
+    from ccbt.cli.ipfs_commands import (
+        ipfs_add,
+        ipfs_content,
+        ipfs_get,
+        ipfs_group,
+        ipfs_peers,
+        ipfs_pin,
+        ipfs_stats,
+        ipfs_unpin,
+    )
+except ImportError:
+    ipfs_group = None  # type: ignore[assignment, misc]
+    ipfs_add = None  # type: ignore[assignment, misc]
+    ipfs_get = None  # type: ignore[assignment, misc]
+    ipfs_pin = None  # type: ignore[assignment, misc]
+    ipfs_unpin = None  # type: ignore[assignment, misc]
+    ipfs_stats = None  # type: ignore[assignment, misc]
+    ipfs_peers = None  # type: ignore[assignment, misc]
+    ipfs_content = None  # type: ignore[assignment, misc]
 
 from ccbt.cli.file_commands import files as files_group
 from ccbt.cli.nat_commands import nat as nat_group
@@ -2066,7 +2098,17 @@ def status(ctx):
                             await ipc_client.close()  # type: ignore[attr-defined]
                 return
 
-            # No daemon running - create local session and show status
+            # No daemon running - create local session and show status.
+            # Explicit warning: these numbers describe a fresh local
+            # session, NOT any running daemon (previously this silently
+            # printed all-zero daemon-looking output).
+            console.print(
+                _(
+                    "[yellow]Warning: no daemon detected — showing an empty local "
+                    "session, not daemon state. Use 'btbt daemon status' or "
+                    "'btbt diagnose' for daemon-true data.[/yellow]"
+                )
+            )
             # Load configuration
             ConfigManager(ctx.obj["config"])
 
@@ -3411,12 +3453,30 @@ cli.add_command(security_cmd)
 cli.add_command(recover_cmd)
 cli.add_command(test_cmd)
 cli.add_command(create_torrent)
+cli.add_command(diagnose_cmd)
 if tonic_group is not None:
     cli.add_command(tonic_group)
 if cas_group is not None:
     cli.add_command(cas_group)
 if hub_group is not None:
     cli.add_command(hub_group)
+if xet_group is not None:
+    cli.add_command(xet_group)
+if msg_group is not None:
+    cli.add_command(msg_group)
+if ipfs_group is not None:
+    cli.add_command(ipfs_group)
+for _ipfs_top_cmd in (
+    ipfs_add,
+    ipfs_get,
+    ipfs_pin,
+    ipfs_unpin,
+    ipfs_stats,
+    ipfs_peers,
+    ipfs_content,
+):
+    if _ipfs_top_cmd is not None:
+        cli.add_command(_ipfs_top_cmd)
 
 
 def main():

@@ -1565,17 +1565,21 @@ class NetworkConfig(BaseModel):
     )
 
     choke_only_slot_replacement_enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
             "When True, disconnect oldest remote-choked interested peers to free slots "
-            "if no peer is requestable and the swarm is near max_peers_per_torrent."
+            "if no peer is requestable. Also engages in small swarms "
+            "(requestable==0 with a non-empty pending queue) regardless of "
+            "choke_only_slot_replacement_min_active_peers / at-limit fraction; "
+            "previously default-off and gated to ~95% of max_peers_per_torrent, "
+            "so it never fired in the measured 2-peer stall."
         ),
     )
     choke_only_slot_replacement_min_active_peers: int = Field(
         default=4,
         ge=2,
         le=256,
-        description="Minimum active peers before choke-only slot replacement may run.",
+        description="Minimum active peers before choke-only slot replacement may run (large-swarm path).",
     )
     choke_only_slot_replacement_min_choke_ratio: float = Field(
         default=0.85,
@@ -1647,13 +1651,15 @@ class NetworkConfig(BaseModel):
         ),
     )
     peer_choked_solo_grace_zero_bytes_cap_seconds: float = Field(
-        default=0.0,
+        default=45.0,
         ge=0.0,
         le=3600.0,
         description=(
-            "When >0 and the peer has delivered zero bytes with no outstanding requests, "
-            "cap solo grace at this many seconds (min with peer_choked_solo_grace_seconds). "
-            "0 disables the cap."
+            "When >0 and the peer has delivered zero bytes, cap solo grace at "
+            "this many seconds (min with peer_choked_solo_grace_seconds), then "
+            "evict and dial a replacement. Default 45 (was 0=disabled): in the "
+            "measured stall a never-unchoking peer was held for the full 180s "
+            "solo grace while it was one of only two peers. 0 disables the cap."
         ),
     )
 
@@ -2032,10 +2038,15 @@ class NetworkConfig(BaseModel):
         description="Minimum pipeline depth",
     )
     pipeline_max_depth: int = Field(
-        default=128,
+        default=48,
         ge=4,
         le=256,
-        description="Maximum pipeline depth (increased for better throughput)",
+        description=(
+            "Maximum adaptive pipeline depth. Default 48 (was 128): the "
+            "throughput/BDP deliverability cap in _calculate_pipeline_depth "
+            "keeps slow peers far below this, while fast peers can still "
+            "keep ~768 KiB in flight per connection."
+        ),
     )
     pipeline_enable_prioritization: bool = Field(
         default=True,
@@ -2503,8 +2514,15 @@ class DiskConfig(BaseModel):
         description="Checkpoint save interval in seconds",
     )
     checkpoint_on_piece: bool = Field(
-        default=True,
-        description="Save checkpoint after each verified piece",
+        default=False,
+        description=(
+            "Save checkpoint after each verified piece. Default False (was "
+            "True): piece-triggered checkpoints are now coalesced to at "
+            "most one per checkpoint_interval in _on_piece_verified, and "
+            "the periodic checkpoint loop (checkpoint_interval, 30s) is "
+            "the primary mechanism — per-piece full checkpoints were pure "
+            "disk churn during fast downloads."
+        ),
     )
     auto_resume: bool = Field(
         default=True,
@@ -2971,13 +2989,25 @@ class DiscoveryConfig(BaseModel):
         ),
     )
     announce_max_trackers_per_round: int = Field(
-        default=0,
+        default=10,
         ge=0,
         le=2048,
         description=(
             "Per announce loop iteration, contact at most this many tracker URLs from the "
             "deduped list, rotating the window each round (0 = contact all in one round). "
-            "Private torrents always use the full list. Reduces simultaneous UDP/HTTP tracker load."
+            "Private torrents always use the full list. Reduces simultaneous UDP/HTTP tracker load. "
+            "Default 10 (was 0=all) so a 36-tracker torrent announces in tiered rounds "
+            "instead of one unbounded 36-way gather."
+        ),
+    )
+    announce_round_deadline_s: float = Field(
+        default=20.0,
+        ge=5.0,
+        le=120.0,
+        description=(
+            "Hard deadline for one announce_to_multiple round; pending tracker "
+            "tasks are cancelled when it expires so one hung tracker cannot "
+            "stretch the round past the announce interval."
         ),
     )
 
@@ -5056,6 +5086,34 @@ class XetSyncConfig(BaseModel):
         None,
         description="Path to allowlist encryption key file",
     )
+    magic_mode: str = Field(
+        default="hf_default",
+        description=(
+            "XET magic number compatibility mode "
+            "(hf_default/custom_header/custom_keyed)"
+        ),
+    )
+    custom_magic: Optional[str] = Field(
+        default=None,
+        description=(
+            "Custom magic hex (0x...) or passphrase for private XET file sharing "
+            "when magic_mode is custom_header or custom_keyed"
+        ),
+    )
+    reject_magic_mismatch: bool = Field(
+        default=True,
+        description="Reject peers whose XET magic profile/proof mismatches local workspace",
+    )
+
+    @field_validator("magic_mode")
+    @classmethod
+    def validate_magic_mode(cls, v: str) -> str:
+        """Validate XET magic compatibility mode."""
+        valid_modes = {"hf_default", "custom_header", "custom_keyed"}
+        if v not in valid_modes:
+            msg = f"Invalid magic_mode: {v}. Must be one of {valid_modes}"
+            raise ValueError(msg)
+        return v
 
     @field_validator("auth_scope")
     @classmethod
@@ -5084,6 +5142,145 @@ class XetSyncConfig(BaseModel):
         valid_modes = {"designated", "best_effort", "broadcast", "consensus"}
         if v not in valid_modes:
             msg = f"Invalid default_sync_mode: {v}. Must be one of {valid_modes}"
+            raise ValueError(msg)
+        return v
+
+
+class MessengerConfig(BaseModel):
+    """Secure end-to-end encrypted P2P messenger & relay configuration."""
+
+    enable_messenger: bool = Field(
+        default=True,
+        description="Enable end-to-end encrypted P2P messenger",
+    )
+    require_allowlist_contacts: bool = Field(
+        default=False,
+        description="Only accept messages from verified Ed25519 allowlist contacts",
+    )
+    enable_forward_secrecy: bool = Field(
+        default=True,
+        description="Enable ephemeral X25519 + BLAKE3 symmetric chain ratchet forward secrecy",
+    )
+    cipher_suite: str = Field(
+        default="chacha20_poly1305",
+        description="Authenticated encryption cipher suite (chacha20_poly1305/aes_256_gcm)",
+    )
+    enable_direct_bep10: bool = Field(
+        default=True,
+        description="Allow direct peer-to-peer BEP 10 ut_ccbt_msg transport",
+    )
+    enable_webrtc_datachannel: bool = Field(
+        default=True,
+        description="Allow WebRTC DataChannel transport for NAT-traversed peers",
+    )
+    enable_workspace_gossip: bool = Field(
+        default=True,
+        description="Propagate encrypted room & live file updates over XET gossip",
+    )
+    enable_secure_relay: bool = Field(
+        default=False,
+        description="Enable blind E2EE secure relay servers for NAT traversal & IP privacy",
+    )
+    secure_relay_urls: list[str] = Field(
+        default_factory=list,
+        description="HTTPS/WSS blind secure relay mailbox URLs",
+    )
+    secure_relay_auth_token: Optional[str] = Field(
+        default=None,
+        description="Optional bearer token for private self-hosted secure relay",
+    )
+    secure_relay_only: bool = Field(
+        default=False,
+        description="Strict IP-privacy mode: route messenger envelopes exclusively via secure relays",
+    )
+    trusted_relay_peers: list[str] = Field(
+        default_factory=list,
+        description="Ed25519 public key hex list of trusted P2P store-and-forward relay peers",
+    )
+    enable_dht_offline_inbox: bool = Field(
+        default=True,
+        description="Publish encrypted offline inbox pointers via BEP 44 mutable DHT records",
+    )
+    offline_store_backend: str = Field(
+        default="auto",
+        description="Offline encrypted blob store backend (auto/ipfs/xet_cas/relay)",
+    )
+    offline_ttl_seconds: int = Field(
+        default=604800,
+        ge=60,
+        le=2592000,
+        description="Retention TTL in seconds for encrypted offline mailbox envelopes",
+    )
+    attachment_transport: str = Field(
+        default="auto",
+        description="Attachment transport backend (auto/xet_cas/ipfs/inline)",
+    )
+    inline_attachment_max_bytes: int = Field(
+        default=32768,
+        ge=1024,
+        le=200000,
+        description="Maximum byte size for inline E2EE envelope attachments before CAS/IPFS offload",
+    )
+    max_attachment_size_mb: int = Field(
+        default=1024,
+        ge=1,
+        le=65536,
+        description="Maximum allowed attachment size in MiB",
+    )
+    encrypt_attachments: bool = Field(
+        default=True,
+        description="Encrypt all attachments with per-file random 256-bit CEK before CAS/IPFS storage",
+    )
+    auto_pin_ipfs_attachments: bool = Field(
+        default=True,
+        description="Automatically pin sent/received IPFS encrypted attachment CIDs locally",
+    )
+    enable_live_file_updates: bool = Field(
+        default=True,
+        description="Deliver real-time XET shared file & shard delta updates inside messenger rooms",
+    )
+    auto_accept_workspace_invites: bool = Field(
+        default=False,
+        description="Automatically accept XET workspace invites from verified contacts",
+    )
+    history_retention_days: int = Field(
+        default=90,
+        ge=0,
+        le=3650,
+        description="Local message history retention in days (0 = ephemeral/in-memory only)",
+    )
+    encrypt_local_history: bool = Field(
+        default=True,
+        description="Encrypt local SQLite message history at rest with AES-256-GCM",
+    )
+
+    @field_validator("cipher_suite")
+    @classmethod
+    def validate_cipher_suite(cls, v: str) -> str:
+        """Validate messenger AEAD cipher suite."""
+        valid = {"chacha20_poly1305", "aes_256_gcm"}
+        if v not in valid:
+            msg = f"Invalid cipher_suite: {v}. Must be one of {valid}"
+            raise ValueError(msg)
+        return v
+
+    @field_validator("offline_store_backend")
+    @classmethod
+    def validate_offline_store_backend(cls, v: str) -> str:
+        """Validate offline store backend."""
+        valid = {"auto", "ipfs", "xet_cas", "relay"}
+        if v not in valid:
+            msg = f"Invalid offline_store_backend: {v}. Must be one of {valid}"
+            raise ValueError(msg)
+        return v
+
+    @field_validator("attachment_transport")
+    @classmethod
+    def validate_attachment_transport(cls, v: str) -> str:
+        """Validate attachment transport backend."""
+        valid = {"auto", "xet_cas", "ipfs", "inline"}
+        if v not in valid:
+            msg = f"Invalid attachment_transport: {v}. Must be one of {valid}"
             raise ValueError(msg)
         return v
 
@@ -5166,6 +5363,10 @@ class Config(BaseModel):
     xet_sync: XetSyncConfig = Field(
         default_factory=XetSyncConfig,
         description="XET folder synchronization configuration",
+    )
+    messenger: MessengerConfig = Field(
+        default_factory=MessengerConfig,
+        description="Secure P2P messenger and relay configuration",
     )
     plugins: PluginsConfig = Field(
         default_factory=PluginsConfig,

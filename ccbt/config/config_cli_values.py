@@ -22,6 +22,8 @@ COMMA_SEPARATED_LIST_PATHS: frozenset[str] = frozenset(
         "discovery.dht_ipv6_bootstrap_nodes",
         "discovery.default_trackers",
         "proxy.proxy_bypass_list",
+        "messenger.secure_relay_urls",
+        "messenger.trusted_relay_peers",
     }
 )
 

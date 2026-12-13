@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,7 +19,6 @@ from ccbt.cas_server.auth import (
 )
 from ccbt.cas_server.store import CasStore
 from ccbt.storage.xet_hashing import hash_to_hex, hex_to_hash
-from ccbt.storage.xet_xorb import Xorb
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +87,7 @@ async def post_xorb(request: web.Request) -> web.Response:
         return _err("malformed hash", 400)
     body = await request.read()
     try:
-        inserted = _store(request).put_xorb(xorb_hash, body)
+        inserted = await asyncio.to_thread(_store(request).put_xorb, xorb_hash, body)
     except ValueError as e:
         return _err(str(e), 400)
     return web.json_response({"was_inserted": inserted})
@@ -100,10 +100,10 @@ async def head_xorb(request: web.Request) -> web.Response:
     xorb_hash = _parse_hash(request.match_info["hash"])
     if xorb_hash is None:
         return _err("malformed hash", 400)
-    raw = _store(request).get_xorb(xorb_hash)
-    if raw is None:
+    size = _store(request).xorb_size(xorb_hash)
+    if size is None:
         return _err("xorb not found", 404)
-    return web.Response(headers={"Content-Length": str(len(raw))})
+    return web.Response(headers={"Content-Length": str(size)})
 
 
 async def get_xorb_bytes(request: web.Request) -> web.Response:
@@ -113,30 +113,45 @@ async def get_xorb_bytes(request: web.Request) -> web.Response:
     xorb_hash = _parse_hash(request.match_info["hash"])
     if xorb_hash is None:
         return _err("malformed hash", 400)
-    raw = _store(request).get_xorb(xorb_hash)
-    if raw is None:
-        return _err("xorb not found", 404)
+    store = _store(request)
     range_header = request.headers.get("Range", "")
     if range_header.startswith("bytes="):
         try:
             start_s, end_s = range_header[len("bytes=") :].split("-", 1)
             start = int(start_s)
-            end = int(end_s) if end_s else len(raw) - 1
+            end_opt = int(end_s) if end_s else None
+            if start < 0:
+                return _err("malformed range", 400)
         except ValueError:
             return _err("malformed range", 400)
-        if start >= len(raw):
+        try:
+            sliced = await asyncio.to_thread(
+                store.get_xorb_slice, xorb_hash, start, end_opt
+            )
+        except ValueError:
+            return _err("malformed range", 400)
+        except IndexError:
             return _err("range not satisfiable", 416)
-        end = min(end, len(raw) - 1)
+        if sliced is None:
+            return _err("xorb not found", 404)
+        chunk_bytes, actual_start, actual_end, total = sliced
         return web.Response(
-            body=raw[start : end + 1],
+            body=chunk_bytes,
             status=206,
             headers={
-                "Content-Range": f"bytes {start}-{end}/{len(raw)}",
+                "Content-Range": f"bytes {actual_start}-{actual_end}/{total}",
                 "Accept-Ranges": "bytes",
             },
             content_type="application/octet-stream",
         )
-    return web.Response(body=raw, content_type="application/octet-stream")
+    raw = await asyncio.to_thread(store.get_xorb, xorb_hash)
+    if raw is None:
+        return _err("xorb not found", 404)
+    return web.Response(
+        body=raw,
+        headers={"Accept-Ranges": "bytes"},
+        content_type="application/octet-stream",
+    )
 
 
 async def post_shard_v1(request: web.Request) -> web.Response:
@@ -145,7 +160,7 @@ async def post_shard_v1(request: web.Request) -> web.Response:
         return r
     body = await request.read()
     try:
-        result = _store(request).put_shard(body)
+        result = await asyncio.to_thread(_store(request).put_shard, body)
     except ValueError as e:
         return _err(str(e), 400)
     return web.json_response({"result": result})
@@ -165,7 +180,7 @@ async def post_shard_v2(
     # hf_xet parses. A {"status": ...} frame is rejected by hf_xet.
     try:
         await resp.write(b'{"type": "validating", "verified": 0, "total": 1}\n')
-        _store(request).put_shard(body)
+        await asyncio.to_thread(_store(request).put_shard, body)
         await resp.write(b'{"type": "validating", "verified": 1, "total": 1}\n')
         await resp.write(b'{"type": "committing", "stage": "uploading"}\n')
         await resp.write(b'{"type": "committing", "stage": "syncing"}\n')
@@ -181,61 +196,142 @@ async def post_shard_v2(
     return resp
 
 
-def _terms_json(info) -> list[dict]:
-    return [
-        {
-            "hash": hash_to_hex(t.xorb_hash),
-            "range": {"start": t.chunk_index_start, "end": t.chunk_index_end},
-            "unpacked_length": t.unpacked_length,
-        }
-        for t in info.terms
-    ]
-
-
-def _check_range(request: web.Request, total: int) -> Optional[web.Response]:
+def _parse_byte_range(
+    request: web.Request, total: int
+) -> tuple[Optional[tuple[int, int]], Optional[web.Response]]:
+    """Parse ``Range: bytes=start-end`` and validate against ``total``."""
     range_header = request.headers.get("Range", "")
-    if range_header.startswith("bytes="):
-        try:
-            start = int(range_header[len("bytes=") :].split("-", 1)[0])
-        except ValueError:
-            return _err("malformed range", 400)
-        if (start >= total > 0) or start > total:
-            return _err("range not satisfiable", 416)
-    return None
+    if not range_header.startswith("bytes="):
+        return None, None
+    try:
+        start_s, end_s = range_header[len("bytes=") :].split("-", 1)
+        start = int(start_s)
+        end = int(end_s) if end_s else max(0, total - 1)
+        if start < 0 or (end_s and end < start):
+            return None, _err("malformed range", 400)
+    except ValueError:
+        return None, _err("malformed range", 400)
+    if (start >= total > 0) or start > total:
+        return None, _err("range not satisfiable", 416)
+    if total == 0:
+        return (0, 0), None
+    return (start, min(end, total - 1)), None
 
 
-def _fetch_entries(request: web.Request, info) -> dict[str, list[dict]]:
+def _build_reconstruction_plan(
+    request: web.Request,
+    info,
+    byte_range: Optional[tuple[int, int]] = None,
+) -> tuple[int, list[dict], dict[str, list[dict]]]:
+    """Compute ``(offset_into_first_range, terms_json, xorbs_v2)`` with optional Range slicing."""
     store = _store(request)
     secret: bytes = request.config_dict[SECRET_KEY]  # type: ignore[assignment]
     base = str(request.url.origin())
-    out: dict[str, list[dict]] = {}
+
+    terms_out: list[dict] = []
+    xorbs_out: dict[str, list[dict]] = {}
+    offset_into_first = 0
+    found_first = False
+    file_cursor = 0
+
     for term in info.terms:
-        raw = store.get_xorb(term.xorb_hash)
-        if raw is None:
-            continue
-        ranges = Xorb.chunk_byte_ranges(raw)
-        if term.chunk_index_end > len(ranges):
-            continue
-        sel = ranges[term.chunk_index_start : term.chunk_index_end]
-        if not sel:
-            continue
-        xorb_hex = hash_to_hex(term.xorb_hash)
-        url = f"{base}/xorbs/default/{xorb_hex}?{sign_transfer_url(secret, xorb_hex)}"
-        out.setdefault(xorb_hex, []).append(
+        term_start_byte = file_cursor
+        term_end_byte = file_cursor + term.unpacked_length
+        file_cursor = term_end_byte
+
+        if byte_range is not None:
+            req_start, req_end = byte_range
+            if term_end_byte <= req_start or term_start_byte > req_end:
+                continue
+
+        layout = store.get_xorb_chunk_layout(term.xorb_hash)
+        c_start = term.chunk_index_start
+        c_end = term.chunk_index_end
+        unpacked_len = term.unpacked_length
+
+        if layout is not None:
+            comp_ranges, uncomp_sizes = layout
+            if c_end <= len(comp_ranges):
+                if byte_range is not None:
+                    req_start, req_end = byte_range
+                    chunk_cursor = term_start_byte
+                    sliced_c_start: Optional[int] = None
+                    sliced_c_end = c_start
+                    sliced_unpacked = 0
+                    first_chunk_byte = term_start_byte
+                    for c_idx in range(c_start, c_end):
+                        c_len = uncomp_sizes[c_idx]
+                        c_byte_start = chunk_cursor
+                        c_byte_end = chunk_cursor + c_len
+                        chunk_cursor = c_byte_end
+                        if c_byte_end <= req_start:
+                            continue
+                        if c_byte_start > req_end:
+                            break
+                        if sliced_c_start is None:
+                            sliced_c_start = c_idx
+                            first_chunk_byte = c_byte_start
+                        sliced_c_end = c_idx + 1
+                        sliced_unpacked += c_len
+                    if sliced_c_start is None:
+                        continue
+                    c_start = sliced_c_start
+                    c_end = sliced_c_end
+                    unpacked_len = sliced_unpacked
+                    if not found_first:
+                        offset_into_first = max(0, req_start - first_chunk_byte)
+                        found_first = True
+
+                sel = comp_ranges[c_start:c_end]
+                if sel:
+                    xorb_hex = hash_to_hex(term.xorb_hash)
+                    url = f"{base}/xorbs/default/{xorb_hex}?{sign_transfer_url(secret, xorb_hex)}"
+                    xorbs_out.setdefault(xorb_hex, []).append(
+                        {
+                            "url": url,
+                            "ranges": [
+                                {
+                                    "chunks": {"start": c_start, "end": c_end},
+                                    "bytes": {
+                                        "start": sel[0][0],
+                                        "end": sel[-1][1] - 1,
+                                    },
+                                }
+                            ],
+                        }
+                    )
+        elif byte_range is not None and not found_first:
+            offset_into_first = max(0, byte_range[0] - term_start_byte)
+            found_first = True
+
+        terms_out.append(
             {
-                "url": url,
-                "ranges": [
-                    {
-                        "chunks": {
-                            "start": term.chunk_index_start,
-                            "end": term.chunk_index_end,
-                        },
-                        "bytes": {"start": sel[0][0], "end": sel[-1][1] - 1},
-                    }
-                ],
+                "hash": hash_to_hex(term.xorb_hash),
+                "range": {"start": c_start, "end": c_end},
+                "unpacked_length": unpacked_len,
             }
         )
-    return out
+
+    return offset_into_first, terms_out, xorbs_out
+
+
+def _xorbs_v2_to_fetch_info_v1(
+    xorbs_v2: dict[str, list[dict]],
+) -> dict[str, list[dict]]:
+    fetch_info: dict[str, list[dict]] = {}
+    for xorb_hex, entries in xorbs_v2.items():
+        fetch_info[xorb_hex] = [
+            {
+                "url": e["url"],
+                "url_range": {
+                    "start": e["ranges"][0]["bytes"]["start"],
+                    "end": e["ranges"][0]["bytes"]["end"],
+                },
+                "range": e["ranges"][0]["chunks"],
+            }
+            for e in entries
+        ]
+    return fetch_info
 
 
 async def get_reconstruction_v2(request: web.Request) -> web.Response:
@@ -248,13 +344,17 @@ async def get_reconstruction_v2(request: web.Request) -> web.Response:
     info = _store(request).get_file_info(file_hash)
     if info is None:
         return _err("file not found", 404)
-    if (r := _check_range(request, info.total_length)) is not None:
-        return r
+    byte_range, err_resp = _parse_byte_range(request, info.total_length)
+    if err_resp is not None:
+        return err_resp
+    offset_into_first, terms, xorbs = await asyncio.to_thread(
+        _build_reconstruction_plan, request, info, byte_range
+    )
     return web.json_response(
         {
-            "offset_into_first_range": 0,
-            "terms": _terms_json(info),
-            "xorbs": _fetch_entries(request, info),
+            "offset_into_first_range": offset_into_first,
+            "terms": terms,
+            "xorbs": xorbs,
         }
     )
 
@@ -269,26 +369,17 @@ async def get_reconstruction_v1(request: web.Request) -> web.Response:
     info = _store(request).get_file_info(file_hash)
     if info is None:
         return _err("file not found", 404)
-    if (r := _check_range(request, info.total_length)) is not None:
-        return r
-    fetch_info: dict[str, list[dict]] = {}
-    for xorb_hex, entries in _fetch_entries(request, info).items():
-        fetch_info[xorb_hex] = [
-            {
-                "url": e["url"],
-                "url_range": {
-                    "start": e["ranges"][0]["bytes"]["start"],
-                    "end": e["ranges"][0]["bytes"]["end"],
-                },
-                "range": e["ranges"][0]["chunks"],
-            }
-            for e in entries
-        ]
+    byte_range, err_resp = _parse_byte_range(request, info.total_length)
+    if err_resp is not None:
+        return err_resp
+    offset_into_first, terms, xorbs = await asyncio.to_thread(
+        _build_reconstruction_plan, request, info, byte_range
+    )
     return web.json_response(
         {
-            "offset_into_first_range": 0,
-            "terms": _terms_json(info),
-            "fetch_info": fetch_info,
+            "offset_into_first_range": offset_into_first,
+            "terms": terms,
+            "fetch_info": _xorbs_v2_to_fetch_info_v1(xorbs),
         }
     )
 
@@ -305,14 +396,20 @@ async def post_reconstructions_batch(request: web.Request) -> web.Response:
         return _err("expected JSON array of file ids", 400)
     store = _store(request)
     files: dict[str, list[dict]] = {}
+    merged_fetch_info: dict[str, list[dict]] = {}
     for hex_id in ids:
         file_hash = _parse_hash(str(hex_id))
         if file_hash is None:
             continue
         info = store.get_file_info(file_hash)
         if info is not None:
-            files[hash_to_hex(file_hash)] = _terms_json(info)
-    return web.json_response({"files": files, "fetch_info": {}})
+            _offset, terms, xorbs = await asyncio.to_thread(
+                _build_reconstruction_plan, request, info, None
+            )
+            files[hash_to_hex(file_hash)] = terms
+            for xorb_hex, entries in _xorbs_v2_to_fetch_info_v1(xorbs).items():
+                merged_fetch_info.setdefault(xorb_hex, []).extend(entries)
+    return web.json_response({"files": files, "fetch_info": merged_fetch_info})
 
 
 async def post_telemetry(request: web.Request) -> web.Response:

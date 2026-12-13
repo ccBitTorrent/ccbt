@@ -416,3 +416,61 @@ def xet_migrate_legacy(
         for err in report.errors:
             console.print(_("[red]Error: {e}[/red]").format(e=err))
         raise SystemExit(1)
+
+
+@xet.command("magic")
+@click.option("-w", "--workspace", default=None, help="Optional workspace ID hex")
+def xet_magic_show(workspace: Optional[str]) -> None:
+    """Display active XET magic number profile & Hugging Face compatibility status."""
+    from ccbt.storage.xet_magic import get_xet_magic_registry
+
+    console = Console()
+    reg = get_xet_magic_registry()
+    info = reg.resolve(workspace).to_public_dict() if workspace else reg.get_status()
+    console.print_json(data=info)
+
+
+@xet.command("set-magic")
+@click.option(
+    "-m",
+    "--mode",
+    type=click.Choice(["hf_default", "custom_header", "custom_keyed"]),
+    required=True,
+    help="hf_default (Hugging Face xet-core v2), custom_header, or custom_keyed",
+)
+@click.option(
+    "-g",
+    "--magic",
+    "custom_magic",
+    default=None,
+    help="Custom magic hex (0x...) or passphrase for private file sharing",
+)
+@click.option(
+    "-w", "--workspace", default=None, help="Bind to a specific workspace ID hex"
+)
+def xet_set_magic(
+    mode: str, custom_magic: Optional[str], workspace: Optional[str]
+) -> None:
+    """Configure Hugging Face default or custom XET magic number profile."""
+    from ccbt.storage.xet_magic import get_xet_magic_registry
+
+    console = Console()
+    reg = get_xet_magic_registry()
+    try:
+        if workspace:
+            prof = reg.bind_workspace(workspace, mode=mode, custom_magic=custom_magic)
+        elif mode == "hf_default" or not custom_magic:
+            prof = reg.reset_default()
+        else:
+            prof = reg.set_default(custom_magic, mode=mode)
+    except ValueError as exc:
+        console.print(f"[red]Invalid XET magic configuration: {exc}[/red]")
+        raise SystemExit(1) from exc
+
+    compat = (
+        "[green]Hugging Face xet-core v2 compatible[/green]"
+        if prof.is_hf_compatible
+        else f"[yellow]Private Custom Magic ({prof.mode}, id={prof.profile_id})[/yellow]"
+    )
+    console.print(f"Active XET Magic: {compat}")
+    console.print(f"Shard Header Tag (32B hex): {prof.shard_header_tag.hex()}")
