@@ -734,8 +734,22 @@ class SessionAdapter(ABC):
         name: str,
         members: Optional[list[str]] = None,
         workspace_id: Optional[str] = None,
+        room_type: str = "group",
+        topic: str = "",
+        relay_urls: Optional[list[str]] = None,
+        onion_hub_url: Optional[str] = None,
+        host_onion_hub: bool = False,
+        info_hash_hex: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create a multi-peer or workspace room."""
+        raise NotImplementedError
+
+    async def msg_room_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch multiuser room lifecycle action."""
+        raise NotImplementedError
+
+    async def msg_message_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch rich message or presence action."""
         raise NotImplementedError
 
     async def msg_list_rooms(self) -> list[dict[str, Any]]:
@@ -831,6 +845,33 @@ class SessionAdapter(ABC):
         offline_ttl_seconds: Optional[int] = None,
     ) -> dict[str, Any]:
         """Configure secure relay parameters at runtime."""
+        raise NotImplementedError
+
+    async def tor_get_status(self) -> dict[str, Any]:
+        """Get Tor routing, leak-guard, and hidden-service status."""
+        raise NotImplementedError
+
+    async def tor_configure(self, **kwargs: Any) -> dict[str, Any]:
+        """Configure Tor runtime settings."""
+        raise NotImplementedError
+
+    async def tor_rotate_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate SOCKS5 isolation credentials and signal Tor NEWNYM."""
+        raise NotImplementedError
+
+    async def tor_add_onion_service(
+        self,
+        *,
+        local_port: int,
+        virtual_port: int = 6881,
+        purpose: str = "bittorrent",
+        private_key_blob: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Provision a Tor v3 Hidden Service via ControlPort."""
+        raise NotImplementedError
+
+    async def tor_remove_onion_service(self, *, service_id: str) -> dict[str, Any]:
+        """Remove an active Tor v3 Hidden Service."""
         raise NotImplementedError
 
     @abstractmethod
@@ -2663,11 +2704,121 @@ class LocalSessionAdapter(SessionAdapter):
         name: str,
         members: Optional[list[str]] = None,
         workspace_id: Optional[str] = None,
+        room_type: str = "group",
+        topic: str = "",
+        relay_urls: Optional[list[str]] = None,
+        onion_hub_url: Optional[str] = None,
+        host_onion_hub: bool = False,
+        info_hash_hex: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create room locally."""
         return await self._resolve_local_messenger().create_room(
-            name, members=members, workspace_id=workspace_id
+            name,
+            members=members,
+            workspace_id=workspace_id,
+            room_type=room_type,
+            topic=topic,
+            relay_urls=relay_urls,
+            onion_hub_url=onion_hub_url,
+            host_onion_hub=host_onion_hub,
+            info_hash_hex=info_hash_hex,
         )
+
+    async def msg_room_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch multiuser room lifecycle action locally."""
+        svc = self._resolve_local_messenger()
+        if action == "info":
+            return svc.get_room_info(str(params.get("room_id", "")))
+        if action == "invite":
+            return svc.create_room_invite(
+                str(params.get("room_id", "")),
+                role=str(params.get("role", "member")),
+                ttl_seconds=int(params.get("ttl_seconds", 604800)),
+            )
+        if action == "join":
+            return await svc.join_room(
+                str(params.get("invite_uri", "")),
+                nickname=str(params.get("nickname", "")),
+            )
+        if action == "join_swarm":
+            return await svc.join_swarm_room(
+                str(params.get("swarm_id", "")),
+                name=str(params.get("name", "")),
+                workspace_id=params.get("workspace_id"),
+                info_hash_hex=params.get("info_hash_hex"),
+                nickname=str(params.get("nickname", "")),
+                relay_urls=params.get("relay_urls"),
+            )
+        if action == "leave":
+            return await svc.leave_room(
+                str(params.get("room_id", "")),
+                purge_local=bool(params.get("purge_local", False)),
+            )
+        if action == "kick":
+            return await svc.kick_member(
+                str(params.get("room_id", "")),
+                str(params.get("target_pk", "")),
+                reason=str(params.get("reason", "")),
+            )
+        if action == "ban":
+            return await svc.ban_member(
+                str(params.get("room_id", "")),
+                str(params.get("target_pk", "")),
+                reason=str(params.get("reason", "")),
+            )
+        if action == "set_role":
+            return await svc.set_member_role(
+                str(params.get("room_id", "")),
+                str(params.get("target_pk", "")),
+                str(params.get("new_role", "member")),
+            )
+        if action == "rotate_keys":
+            return await svc.rotate_room_keys(str(params.get("room_id", "")))
+        if action == "set_topic":
+            return await svc.set_room_topic(
+                str(params.get("room_id", "")),
+                topic=str(params.get("topic", "")),
+                name=params.get("name"),
+            )
+        if action == "sync":
+            return await svc.sync_room_dag(str(params.get("room_id", "")))
+        msg = f"Unknown room action: {action}"
+        raise ValueError(msg)
+
+    async def msg_message_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch rich message / presence action locally."""
+        svc = self._resolve_local_messenger()
+        if action == "edit":
+            return await svc.edit_message(
+                str(params.get("msg_id", "")), str(params.get("new_text", ""))
+            )
+        if action == "redact":
+            return await svc.redact_message(
+                str(params.get("msg_id", "")),
+                reason=str(params.get("reason", "")),
+            )
+        if action == "react":
+            return await svc.react_message(
+                str(params.get("msg_id", "")),
+                str(params.get("emoji", "")),
+                remove=bool(params.get("remove", False)),
+            )
+        if action == "pin":
+            return await svc.pin_message(
+                str(params.get("msg_id", "")),
+                pinned=bool(params.get("pinned", True)),
+            )
+        if action == "presence":
+            return await svc.publish_presence(
+                str(params.get("room_id", "")),
+                status=str(params.get("status", "online")),
+                nickname=str(params.get("nickname", "")),
+            )
+        if action == "get_presence":
+            room_id = str(params.get("room_id", ""))
+            return {"room_id": room_id, "presence": svc.get_room_presence(room_id)}
+        msg = f"Unknown message action: {action}"
+        raise ValueError(msg)
 
     async def msg_list_rooms(self) -> list[dict[str, Any]]:
         """List rooms locally."""
@@ -2800,6 +2951,122 @@ class LocalSessionAdapter(SessionAdapter):
             offline_store_backend=offline_store_backend,
             offline_ttl_seconds=offline_ttl_seconds,
         )
+
+    def _resolve_local_tor_controller(self) -> Any:
+        """Resolve or create local TorController."""
+        getter = getattr(self.session_manager, "get_tor_controller", None)
+        if callable(getter):
+            return getter()
+        ctrl = getattr(self, "_fallback_tor_controller", None)
+        if ctrl is None:
+            from ccbt.config.config import get_config
+            from ccbt.proxy.tor_controller import TorController
+
+            cfg = getattr(self.session_manager, "config", None) or get_config()
+            tor_cfg = getattr(cfg, "tor", None)
+            ctrl = TorController(
+                host=str(getattr(tor_cfg, "control_host", "127.0.0.1")),
+                port=int(getattr(tor_cfg, "control_port", 9051)),
+                password=getattr(tor_cfg, "control_password", None),
+                cookie_file=getattr(tor_cfg, "control_cookie_file", None),
+            )
+            self._fallback_tor_controller = ctrl
+        return ctrl
+
+    async def tor_get_status(self) -> dict[str, Any]:
+        """Get Tor routing, leak-guard, and hidden-service status locally."""
+        fn = getattr(self.session_manager, "get_tor_status", None)
+        if callable(fn):
+            return await fn()
+        from ccbt.config.config import get_config
+        from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        cfg = getattr(self.session_manager, "config", None) or get_config()
+        posture = TorAnonymityGuard.get_posture_report(cfg)
+        tor_cfg = getattr(cfg, "tor", None)
+        if bool(getattr(tor_cfg, "control_enabled", False)):
+            ctrl = self._resolve_local_tor_controller()
+            posture["control"] = await ctrl.get_status()
+            posture["onion_services"] = posture["control"].get("onion_services", [])
+        else:
+            posture["control"] = {"connected": False, "enabled": False}
+        posture["socks_host"] = getattr(tor_cfg, "socks_host", "127.0.0.1")
+        posture["socks_port"] = getattr(tor_cfg, "socks_port", 9050)
+        posture["primary_onion_host"] = None
+        posture["isolation_generation"] = get_tor_isolation_manager().generation
+        return posture
+
+    async def tor_configure(self, **kwargs: Any) -> dict[str, Any]:
+        """Update Tor runtime configuration locally."""
+        fn = getattr(self.session_manager, "configure_tor", None)
+        if callable(fn):
+            return await fn(**kwargs)
+        from ccbt.config.config import get_config
+
+        cfg = getattr(self.session_manager, "config", None) or get_config()
+        tor_cfg = getattr(cfg, "tor", None)
+        if tor_cfg is None:
+            msg = "Tor configuration section unavailable"
+            raise RuntimeError(msg)
+        for field in (
+            "enabled",
+            "privacy_mode",
+            "socks_host",
+            "socks_port",
+            "control_enabled",
+            "control_host",
+            "control_port",
+            "control_password",
+            "enable_onion_seeding",
+            "stream_isolation",
+            "anonymous_handshake",
+            "fail_closed",
+        ):
+            if field in kwargs and kwargs[field] is not None:
+                setattr(tor_cfg, field, kwargs[field])
+        return await self.tor_get_status()
+
+    async def tor_rotate_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate local SOCKS5 isolation credentials and signal NEWNYM if enabled."""
+        fn = getattr(self.session_manager, "rotate_tor_circuits", None)
+        if callable(fn):
+            return await fn(force=force)
+        from ccbt.config.config import get_config
+        from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+
+        gen = get_tor_isolation_manager().rotate_all()
+        cfg = getattr(self.session_manager, "config", None) or get_config()
+        tor_cfg = getattr(cfg, "tor", None)
+        newnym: dict[str, Any] = {"rotated": False, "reason": "control_disabled"}
+        if bool(getattr(tor_cfg, "control_enabled", False)):
+            ctrl = self._resolve_local_tor_controller()
+            newnym = await ctrl.rotate_circuits(force=force)
+        return {"isolation_generation": gen, "newnym": newnym}
+
+    async def tor_add_onion_service(
+        self,
+        *,
+        local_port: int,
+        virtual_port: int = 6881,
+        purpose: str = "bittorrent",
+        private_key_blob: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Provision a Tor v3 Hidden Service via ControlPort locally."""
+        ctrl = self._resolve_local_tor_controller()
+        handle = await ctrl.add_onion_service(
+            local_port,
+            virtual_port=virtual_port,
+            private_key_blob=private_key_blob,
+            purpose=purpose,
+        )
+        return handle.to_dict()
+
+    async def tor_remove_onion_service(self, *, service_id: str) -> dict[str, Any]:
+        """Tear down an active Tor v3 Hidden Service locally."""
+        ctrl = self._resolve_local_tor_controller()
+        removed = await ctrl.remove_onion_service(service_id)
+        return {"service_id": service_id, "removed": removed}
 
     async def start_media_stream(
         self,
@@ -3786,11 +4053,33 @@ class DaemonSessionAdapter(SessionAdapter):
         name: str,
         members: Optional[list[str]] = None,
         workspace_id: Optional[str] = None,
+        room_type: str = "group",
+        topic: str = "",
+        relay_urls: Optional[list[str]] = None,
+        onion_hub_url: Optional[str] = None,
+        host_onion_hub: bool = False,
+        info_hash_hex: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create room via daemon IPC."""
         return await self.ipc_client.msg_create_room(
-            name=name, members=members, workspace_id=workspace_id
+            name=name,
+            members=members,
+            workspace_id=workspace_id,
+            room_type=room_type,
+            topic=topic,
+            relay_urls=relay_urls,
+            onion_hub_url=onion_hub_url,
+            host_onion_hub=host_onion_hub,
+            info_hash_hex=info_hash_hex,
         )
+
+    async def msg_room_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch multiuser room lifecycle action via daemon IPC."""
+        return await self.ipc_client.msg_room_action(action=action, **params)
+
+    async def msg_message_action(self, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch rich message / presence action via daemon IPC."""
+        return await self.ipc_client.msg_message_action(action=action, **params)
 
     async def msg_list_rooms(self) -> list[dict[str, Any]]:
         """List rooms via daemon IPC."""
@@ -3922,6 +4211,38 @@ class DaemonSessionAdapter(SessionAdapter):
             offline_store_backend=offline_store_backend,
             offline_ttl_seconds=offline_ttl_seconds,
         )
+
+    async def tor_get_status(self) -> dict[str, Any]:
+        """Get Tor status via daemon IPC."""
+        return await self.ipc_client.tor_get_status()
+
+    async def tor_configure(self, **kwargs: Any) -> dict[str, Any]:
+        """Configure Tor via daemon IPC."""
+        return await self.ipc_client.tor_configure(**kwargs)
+
+    async def tor_rotate_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate Tor circuits via daemon IPC."""
+        return await self.ipc_client.tor_rotate_circuits(force=force)
+
+    async def tor_add_onion_service(
+        self,
+        *,
+        local_port: int,
+        virtual_port: int = 6881,
+        purpose: str = "bittorrent",
+        private_key_blob: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Add onion service via daemon IPC."""
+        return await self.ipc_client.tor_add_onion_service(
+            local_port=local_port,
+            virtual_port=virtual_port,
+            purpose=purpose,
+            private_key_blob=private_key_blob,
+        )
+
+    async def tor_remove_onion_service(self, *, service_id: str) -> dict[str, Any]:
+        """Remove onion service via daemon IPC."""
+        return await self.ipc_client.tor_remove_onion_service(service_id=service_id)
 
     async def start_media_stream(
         self,

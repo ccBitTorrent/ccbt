@@ -402,7 +402,7 @@ class SecureMessaging:
 
 @dataclass
 class SecureEnvelopeV2:
-    """Hardened v2 E2EE envelope with forward secrecy, AAD binding, and room support."""
+    """Hardened v2 E2EE envelope with forward secrecy, AAD binding, epoch & causal DAG support."""
 
     version: int
     msg_id: str
@@ -418,10 +418,12 @@ class SecureEnvelopeV2:
     ciphertext: bytes
     signature: bytes
     ratchet_step: int = 0
+    epoch: int = 0
+    parents: tuple[str, ...] = ()
 
     def canonical_aad(self) -> bytes:
         """Build deterministic canonical JSON AAD bound into AEAD & Ed25519 signature."""
-        header = {
+        header: dict[str, Any] = {
             "cipher_suite": self.cipher_suite,
             "content_type": self.content_type,
             "epk": self.ephemeral_public_key.hex() if self.ephemeral_public_key else "",
@@ -436,6 +438,10 @@ class SecureEnvelopeV2:
             "ts": round(self.timestamp, 6),
             "v": self.version,
         }
+        if self.epoch > 0:
+            header["epoch"] = int(self.epoch)
+        if self.parents:
+            header["parents"] = list(self.parents)
         return json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     def signing_transcript(self) -> bytes:
@@ -449,7 +455,7 @@ class SecureEnvelopeV2:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize envelope to JSON-friendly dictionary."""
-        return {
+        out: dict[str, Any] = {
             "v": self.version,
             "msg_id": self.msg_id,
             "room_id": self.room_id,
@@ -469,6 +475,11 @@ class SecureEnvelopeV2:
             "signature": self.signature.hex(),
             "ratchet_step": self.ratchet_step,
         }
+        if self.epoch > 0:
+            out["epoch"] = int(self.epoch)
+        if self.parents:
+            out["parents"] = list(self.parents)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SecureEnvelopeV2:
@@ -476,6 +487,8 @@ class SecureEnvelopeV2:
         try:
             rpk_hex = data.get("recipient_pk")
             epk_hex = data.get("epk")
+            raw_parents = data.get("parents") or ()
+            parents_tuple = tuple(str(p) for p in raw_parents if p)
             return cls(
                 version=int(data.get("v", 2)),
                 msg_id=str(data["msg_id"]),
@@ -491,10 +504,137 @@ class SecureEnvelopeV2:
                 ciphertext=bytes.fromhex(str(data["ciphertext"])),
                 signature=bytes.fromhex(str(data["signature"])),
                 ratchet_step=int(data.get("ratchet_step", 0)),
+                epoch=int(data.get("epoch", 0)),
+                parents=parents_tuple,
             )
         except Exception as exc:
             msg = f"Malformed SecureEnvelopeV2 payload: {exc}"
             raise SecureMessageError(msg) from exc
+
+
+class SenderKeyRatchetState:
+    """Megolm-style forward-secret symmetric ratchet state per ``(room_id, epoch, sender)``.
+
+    Advances ``chain_key`` in-place and immediately discards prior chain keys so that
+    compromising current memory/disk state cannot decrypt earlier steps in the same epoch.
+    Out-of-order skipped message keys are cached in a bounded FIFO dictionary.
+    """
+
+    MAX_SKIPPED_KEYS = 512
+    MAX_SKIP_AHEAD = 2048
+
+    def __init__(
+        self,
+        *,
+        chain_key: bytes,
+        next_step: int = 0,
+        seed_export_only: Optional[bytes] = None,
+        skipped_keys: Optional[OrderedDict[int, bytes]] = None,
+    ) -> None:
+        """Initialize forward-secret Sender Key ratchet state."""
+        if len(chain_key) != 32:
+            msg = "Ratchet chain_key must be 32 bytes"
+            raise SecureMessageError(msg)
+        self.chain_key = chain_key
+        self.next_step = int(next_step)
+        # Optional initial seed retained ONLY prior to first ratcheted send if caller shares
+        # initial Sender Key with newly invited peers in epoch; cleared on explicit seal.
+        self.initial_seed = seed_export_only
+        self.skipped_keys: OrderedDict[int, bytes] = (
+            skipped_keys if skipped_keys is not None else OrderedDict()
+        )
+
+    @classmethod
+    def from_sender_seed(cls, sender_seed: bytes) -> SenderKeyRatchetState:
+        """Initialize ratchet chain root from a 32-byte Sender Key seed."""
+        if len(sender_seed) != 32:
+            msg = "Sender Key seed must be 32 bytes"
+            raise SecureMessageError(msg)
+        root_chain = blake3(b"ccbt-ratchet-root", key=sender_seed).digest()
+        return cls(
+            chain_key=root_chain,
+            next_step=0,
+            seed_export_only=sender_seed,
+        )
+
+    def derive_next_send_key(self) -> tuple[int, bytes]:
+        """Advance local outbound ratchet by 1 step and erase the previous chain_key."""
+        step = self.next_step
+        msg_key = blake3(
+            f"ccbt-ratchet-msg:{step}".encode(), key=self.chain_key
+        ).digest()
+        self.chain_key = blake3(b"ccbt-ratchet-advance", key=self.chain_key).digest()
+        self.next_step = step + 1
+        return step, msg_key
+
+    def consume_step_key(self, step: int) -> bytes:
+        """Consume message key for ``step``, advancing chain and caching skipped steps."""
+        if step < 0:
+            msg = f"Negative ratchet_step: {step}"
+            raise SecureMessageError(msg)
+
+        if step in self.skipped_keys:
+            return self.skipped_keys.pop(step)
+
+        if step < self.next_step:
+            msg = (
+                f"Ratchet step {step} already consumed and erased for forward secrecy "
+                f"(next_step={self.next_step})"
+            )
+            raise SecureMessageError(msg)
+
+        delta = step - self.next_step
+        if delta > self.MAX_SKIP_AHEAD:
+            msg = f"Ratchet step jump {delta} exceeds MAX_SKIP_AHEAD ({self.MAX_SKIP_AHEAD})"
+            raise SecureMessageError(msg)
+
+        while self.next_step < step:
+            cur = self.next_step
+            skipped_mk = blake3(
+                f"ccbt-ratchet-msg:{cur}".encode(), key=self.chain_key
+            ).digest()
+            self.skipped_keys[cur] = skipped_mk
+            while len(self.skipped_keys) > self.MAX_SKIPPED_KEYS:
+                self.skipped_keys.popitem(last=False)
+            self.chain_key = blake3(
+                b"ccbt-ratchet-advance", key=self.chain_key
+            ).digest()
+            self.next_step = cur + 1
+
+        # Now self.next_step == step
+        target_mk = blake3(
+            f"ccbt-ratchet-msg:{step}".encode(), key=self.chain_key
+        ).digest()
+        self.chain_key = blake3(b"ccbt-ratchet-advance", key=self.chain_key).digest()
+        self.next_step = step + 1
+        return target_mk
+
+    def erase_initial_seed(self) -> None:
+        """Purge initial seed so past steps 0..next_step-1 are strictly unrecoverable."""
+        self.initial_seed = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize current forward-ratcheted state for encrypted local persistence."""
+        return {
+            "chain_key": self.chain_key.hex(),
+            "next_step": self.next_step,
+            "initial_seed": self.initial_seed.hex() if self.initial_seed else None,
+            "skipped_keys": {str(k): v.hex() for k, v in self.skipped_keys.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SenderKeyRatchetState:
+        """Restore ratchet state from dictionary."""
+        skipped: OrderedDict[int, bytes] = OrderedDict()
+        for k_str, v_hex in (data.get("skipped_keys") or {}).items():
+            skipped[int(k_str)] = bytes.fromhex(str(v_hex))
+        seed_hex = data.get("initial_seed")
+        return cls(
+            chain_key=bytes.fromhex(str(data["chain_key"])),
+            next_step=int(data.get("next_step", 0)),
+            seed_export_only=bytes.fromhex(seed_hex) if seed_hex else None,
+            skipped_keys=skipped,
+        )
 
 
 class MessengerCryptoV2:
@@ -535,8 +675,12 @@ class MessengerCryptoV2:
         self._send_seq: dict[str, int] = {}
         self._send_ratchet_roots: dict[str, bytes] = {}
         self._recv_ratchet_roots: dict[str, bytes] = {}
-        # room_id -> {sender_pk_hex: 32-byte sender key}
+        # Legacy compatibility map: room_id -> {sender_pk_hex: 32-byte initial seed}
         self._room_sender_keys: dict[str, dict[str, bytes]] = {}
+        # Epoch-rotated forward-secret ratchets: (room_id, epoch, sender_pk_hex) -> SenderKeyRatchetState
+        self._room_ratchets: dict[tuple[str, int, str], SenderKeyRatchetState] = {}
+        self._room_epochs: dict[str, int] = {}
+        self._room_epoch_secrets: dict[tuple[str, int], bytes] = {}
         self._seen_msg_ids: OrderedDict[str, float] = OrderedDict()
 
     @staticmethod
@@ -558,10 +702,12 @@ class MessengerCryptoV2:
 
     @staticmethod
     def _derive_ratchet_step_key(base_secret: bytes, step: int) -> bytes:
-        """Derive deterministic forward-ratcheted message key for ``step``."""
+        """Derive deterministic forward-ratcheted message key for ``step`` (unbounded beyond 4096)."""
+        if step < 0 or step > 10_000_000:
+            msg = f"Invalid ratchet_step: {step}"
+            raise SecureMessageError(msg)
         chain = blake3(b"ccbt-ratchet-root", key=base_secret).digest()
-        bounded = max(0, min(step, 4096))
-        for _ in range(bounded):
+        for _ in range(step):
             chain = blake3(b"ccbt-ratchet-advance", key=chain).digest()
         return blake3(f"ccbt-ratchet-msg:{step}".encode(), key=chain).digest()
 
@@ -589,40 +735,187 @@ class MessengerCryptoV2:
         while len(self._seen_msg_ids) > self.MAX_REPLAY_CACHE:
             self._seen_msg_ids.popitem(last=False)
 
-    # -------------------------------------------------------- Sender Keys (Rooms)
-    def get_or_create_own_sender_key(self, room_id: str) -> bytes:
-        """Return or generate local 32-byte Sender Key for ``room_id``."""
+    # -------------------------------------------------------- Sender Keys & Epochs (Rooms)
+    def get_room_epoch(self, room_id: str) -> int:
+        """Return active cryptographic epoch for ``room_id`` (default 0)."""
+        return int(self._room_epochs.get(room_id, 0))
+
+    def set_room_epoch_secret(
+        self, room_id: str, epoch: int, epoch_secret: bytes
+    ) -> None:
+        """Install shared 32-byte ``epoch_secret`` and advance current epoch if newer."""
+        if len(epoch_secret) != 32:
+            msg = "Room epoch_secret must be 32 bytes"
+            raise SecureMessageError(msg)
+        ep = int(epoch)
+        self._room_epoch_secrets[(room_id, ep)] = epoch_secret
+        if ep >= self.get_room_epoch(room_id):
+            self._room_epochs[room_id] = ep
+
+    def get_or_create_epoch_secret(
+        self, room_id: str, epoch: Optional[int] = None
+    ) -> bytes:
+        """Return or initialize 32-byte ``epoch_secret`` for ``(room_id, epoch)``."""
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
+        key = (room_id, ep)
+        if key not in self._room_epoch_secrets:
+            self._room_epoch_secrets[key] = secrets.token_bytes(32)
+            if ep > self.get_room_epoch(room_id):
+                self._room_epochs[room_id] = ep
+        return self._room_epoch_secrets[key]
+
+    def derive_blind_room_tag(self, room_id: str, epoch: Optional[int] = None) -> str:
+        """Derive blinded relay mailbox tag hiding ``room_id`` from relays and ex-members."""
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
+        secret = self._room_epoch_secrets.get((room_id, ep))
+        if secret is not None:
+            return blake3(
+                f"ccbt-blind-room-tag-v2:{room_id}:{ep}".encode(),
+                key=secret,
+            ).hexdigest()[:32]
+        return blake3(b"ccbt-relay-tag:" + room_id.encode("utf-8")).hexdigest()[:32]
+
+    def rotate_room_epoch(
+        self,
+        room_id: str,
+        *,
+        new_epoch: Optional[int] = None,
+        epoch_secret: Optional[bytes] = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Advance room to ``new_epoch`` with fresh ``epoch_secret`` and fresh own Sender Key."""
+        ep = (
+            int(new_epoch)
+            if new_epoch is not None
+            else (self.get_room_epoch(room_id) + 1)
+        )
+        secret = epoch_secret if epoch_secret is not None else secrets.token_bytes(32)
+        self.set_room_epoch_secret(room_id, ep, secret)
+        own_seed = secrets.token_bytes(32)
         our_pk_hex = self.key_manager.get_public_key_bytes().hex()
+        self._room_ratchets[(room_id, ep, our_pk_hex)] = (
+            SenderKeyRatchetState.from_sender_seed(own_seed)
+        )
+        self._room_sender_keys.setdefault(room_id, {})[our_pk_hex] = own_seed
+        return ep, secret, own_seed
+
+    def get_or_create_own_sender_key(
+        self, room_id: str, epoch: Optional[int] = None
+    ) -> bytes:
+        """Return or generate local 32-byte initial Sender Key seed for ``(room_id, epoch)``."""
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
+        our_pk_hex = self.key_manager.get_public_key_bytes().hex()
+        rkey = (room_id, ep, our_pk_hex)
+        state = self._room_ratchets.get(rkey)
+        if state is not None and state.initial_seed is not None:
+            return state.initial_seed
+
         room_map = self._room_sender_keys.setdefault(room_id, {})
-        if our_pk_hex not in room_map:
-            room_map[our_pk_hex] = secrets.token_bytes(32)
-        return room_map[our_pk_hex]
+        if ep == 0 and our_pk_hex in room_map and state is None:
+            seed = room_map[our_pk_hex]
+        else:
+            seed = secrets.token_bytes(32)
+            room_map[our_pk_hex] = seed
+        if state is None:
+            self._room_ratchets[rkey] = SenderKeyRatchetState.from_sender_seed(seed)
+        return seed
+
+    def seal_own_sender_seed(self, room_id: str, epoch: Optional[int] = None) -> None:
+        """Erase initial Sender Key seed in memory so consumed steps are unrecoverable."""
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
+        our_pk_hex = self.key_manager.get_public_key_bytes().hex()
+        state = self._room_ratchets.get((room_id, ep, our_pk_hex))
+        if state is not None:
+            state.erase_initial_seed()
+        if room_id in self._room_sender_keys:
+            self._room_sender_keys[room_id].pop(our_pk_hex, None)
 
     def register_peer_sender_key(
-        self, room_id: str, sender_public_key: bytes, sender_key: bytes
+        self,
+        room_id: str,
+        sender_public_key: bytes,
+        sender_key: bytes,
+        *,
+        epoch: Optional[int] = None,
     ) -> None:
-        """Register a room member's 32-byte Sender Key received via 1:1 E2EE."""
+        """Register a room member's 32-byte Sender Key seed for ``(room_id, epoch)``."""
         if len(sender_key) != 32:
             msg = "Sender Key must be 32 bytes"
             raise SecureMessageError(msg)
-        self._room_sender_keys.setdefault(room_id, {})[sender_public_key.hex()] = (
-            sender_key
-        )
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
+        pk_hex = sender_public_key.hex().lower()
+        self._room_sender_keys.setdefault(room_id, {})[pk_hex] = sender_key
+        rkey = (room_id, ep, pk_hex)
+        # Do not reset an already-advanced ratchet unless seed changed or new epoch
+        existing = self._room_ratchets.get(rkey)
+        if existing is None or (
+            existing.initial_seed is not None and existing.initial_seed != sender_key
+        ):
+            self._room_ratchets[rkey] = SenderKeyRatchetState.from_sender_seed(
+                sender_key
+            )
 
-    def export_sender_keys(self) -> dict[str, dict[str, str]]:
-        """Export room sender keys as hex mapping for encrypted persistence."""
-        return {
+    def export_sender_keys(self) -> dict[str, Any]:
+        """Export room sender keys, epochs, and forward-ratcheted state for encrypted persistence."""
+        legacy = {
             room_id: {pk: sk.hex() for pk, sk in members.items()}
             for room_id, members in self._room_sender_keys.items()
         }
+        ratchets = {
+            f"{rid}|{ep}|{pk}": st.to_dict()
+            for (rid, ep, pk), st in self._room_ratchets.items()
+        }
+        epochs = {rid: int(ep) for rid, ep in self._room_epochs.items()}
+        epoch_secrets = {
+            f"{rid}|{ep}": sec.hex()
+            for (rid, ep), sec in self._room_epoch_secrets.items()
+        }
+        return {
+            **legacy,
+            "__v2_ratchets__": ratchets,
+            "__v2_epochs__": epochs,
+            "__v2_epoch_secrets__": epoch_secrets,
+        }
 
-    def import_sender_keys(self, data: dict[str, dict[str, str]]) -> None:
-        """Import persisted room sender keys."""
+    def import_sender_keys(self, data: dict[str, Any]) -> None:
+        """Import persisted room sender keys and v2 forward-ratcheted epoch state."""
         for room_id, members in data.items():
+            if room_id.startswith("__v2_"):
+                continue
+            if not isinstance(members, dict):
+                continue
             target = self._room_sender_keys.setdefault(room_id, {})
             for pk_hex, sk_hex in members.items():
-                if len(sk_hex) == 64:
-                    target[pk_hex] = bytes.fromhex(sk_hex)
+                if isinstance(sk_hex, str) and len(sk_hex) == 64:
+                    seed = bytes.fromhex(sk_hex)
+                    target[pk_hex.lower()] = seed
+                    rkey = (room_id, 0, pk_hex.lower())
+                    if rkey not in self._room_ratchets:
+                        self._room_ratchets[rkey] = (
+                            SenderKeyRatchetState.from_sender_seed(seed)
+                        )
+
+        epochs = data.get("__v2_epochs__")
+        if isinstance(epochs, dict):
+            for rid, ep in epochs.items():
+                self._room_epochs[str(rid)] = int(ep)
+
+        epoch_secrets = data.get("__v2_epoch_secrets__")
+        if isinstance(epoch_secrets, dict):
+            for composite, sec_hex in epoch_secrets.items():
+                parts = str(composite).rsplit("|", 1)
+                if len(parts) == 2 and len(str(sec_hex)) == 64:
+                    self._room_epoch_secrets[(parts[0], int(parts[1]))] = bytes.fromhex(
+                        str(sec_hex)
+                    )
+
+        ratchets = data.get("__v2_ratchets__")
+        if isinstance(ratchets, dict):
+            for composite, st_dict in ratchets.items():
+                parts = str(composite).rsplit("|", 2)
+                if len(parts) == 3 and isinstance(st_dict, dict):
+                    self._room_ratchets[(parts[0], int(parts[1]), parts[2].lower())] = (
+                        SenderKeyRatchetState.from_dict(st_dict)
+                    )
 
     # -------------------------------------------------------- 1:1 Direct Envelopes
     def encrypt_direct_envelope(
@@ -768,20 +1061,34 @@ class MessengerCryptoV2:
         plaintext: bytes,
         room_id: str,
         *,
+        epoch: Optional[int] = None,
+        parents: tuple[str, ...] = (),
         content_type: str = "application/json",
         cipher_suite: Optional[str] = None,
     ) -> SecureEnvelopeV2:
-        """Encrypt and sign a multi-peer room message using sender's Room Sender Key."""
+        """Encrypt and sign a multi-peer room message advancing local forward-secret ratchet."""
         suite = cipher_suite or self.cipher_suite
+        ep = self.get_room_epoch(room_id) if epoch is None else int(epoch)
         our_pk = self.key_manager.get_public_key_bytes()
-        sender_key = self.get_or_create_own_sender_key(room_id)
-        seq_key = f"room:{room_id}"
-        seq = self._send_seq.get(seq_key, 0) + 1
-        self._send_seq[seq_key] = seq
-        ratchet_step = seq if self.enable_forward_secrecy else 0
-        msg_key = self._derive_ratchet_step_key(sender_key, ratchet_step)
-        nonce = secrets.token_bytes(12)
+        our_pk_hex = our_pk.hex().lower()
 
+        rkey = (room_id, ep, our_pk_hex)
+        if rkey not in self._room_ratchets:
+            self.get_or_create_own_sender_key(room_id, epoch=ep)
+
+        ratchet_state = self._room_ratchets[rkey]
+        if self.enable_forward_secrecy:
+            ratchet_step, msg_key = ratchet_state.derive_next_send_key()
+            seq = ratchet_step + 1
+        else:
+            seed = self.get_or_create_own_sender_key(room_id, epoch=ep)
+            seq_key = f"room:{room_id}:{ep}"
+            seq = self._send_seq.get(seq_key, 0) + 1
+            self._send_seq[seq_key] = seq
+            ratchet_step = 0
+            msg_key = self._derive_ratchet_step_key(seed, 0)
+
+        nonce = secrets.token_bytes(12)
         env = SecureEnvelopeV2(
             version=2,
             msg_id=uuid.uuid4().hex,
@@ -797,6 +1104,8 @@ class MessengerCryptoV2:
             ciphertext=b"",
             signature=b"",
             ratchet_step=ratchet_step,
+            epoch=ep,
+            parents=tuple(str(p) for p in parents if p),
         )
         aad = env.canonical_aad()
         env.ciphertext = self._aead_encrypt(msg_key, nonce, plaintext, aad, suite)
@@ -808,8 +1117,9 @@ class MessengerCryptoV2:
         envelope: SecureEnvelopeV2,
         *,
         check_replay: bool = True,
+        fallback_sender_seed: Optional[bytes] = None,
     ) -> bytes:
-        """Verify Ed25519 signature and decrypt room envelope via peer's Sender Key."""
+        """Verify Ed25519 signature and decrypt room envelope via forward-ratcheted Sender Key."""
         if not self.key_manager.verify_signature(
             envelope.signing_transcript(),
             envelope.signature,
@@ -818,18 +1128,42 @@ class MessengerCryptoV2:
             msg = "Invalid Ed25519 signature on room SecureEnvelopeV2"
             raise SecureMessageError(msg)
 
-        sender_hex = envelope.sender_public_key.hex()
-        room_keys = self._room_sender_keys.get(envelope.room_id, {})
-        sender_key = room_keys.get(sender_hex)
-        if sender_key is None:
-            msg = f"Missing Sender Key for peer {sender_hex[:16]} in room {envelope.room_id}"
+        sender_hex = envelope.sender_public_key.hex().lower()
+        ep = int(envelope.epoch)
+        rkey = (envelope.room_id, ep, sender_hex)
+        ratchet_state = self._room_ratchets.get(rkey)
+
+        if ratchet_state is None:
+            legacy_seed = (
+                self._room_sender_keys.get(envelope.room_id, {}).get(sender_hex)
+                if ep == 0
+                else None
+            )
+            seed_to_use = legacy_seed or fallback_sender_seed
+            if seed_to_use is not None:
+                ratchet_state = SenderKeyRatchetState.from_sender_seed(seed_to_use)
+                self._room_ratchets[rkey] = ratchet_state
+
+        if ratchet_state is None:
+            msg = (
+                f"Missing Sender Key for peer {sender_hex[:16]} "
+                f"in room {envelope.room_id} (epoch={ep})"
+            )
             raise SecureMessageError(msg)
 
         if check_replay:
             self._record_and_check_replay(envelope.msg_id)
 
         try:
-            msg_key = self._derive_ratchet_step_key(sender_key, envelope.ratchet_step)
+            if not self.enable_forward_secrecy and envelope.ratchet_step == 0:
+                seed = ratchet_state.initial_seed
+                if seed is not None:
+                    msg_key = self._derive_ratchet_step_key(seed, 0)
+                else:
+                    msg_key = ratchet_state.consume_step_key(0)
+            else:
+                msg_key = ratchet_state.consume_step_key(envelope.ratchet_step)
+
             return self._aead_decrypt(
                 msg_key,
                 envelope.nonce,
@@ -837,6 +1171,8 @@ class MessengerCryptoV2:
                 envelope.canonical_aad(),
                 envelope.cipher_suite,
             )
+        except SecureMessageError:
+            raise
         except Exception as exc:
             msg = f"Room AEAD decryption failed for {envelope.msg_id}: {exc}"
             raise SecureMessageError(msg) from exc

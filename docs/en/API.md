@@ -159,10 +159,9 @@ Properties and methods:
 
 ### AsyncPeerConnection
 
-Async peer connection with pipelining, tit-for-tat choking, and adaptive block sizing.
+Async peer connection with deep request pipelining, tit-for-tat choking, SOCKS5/Tor stream support, and adaptive block sizing.
 
-!!! note "Implementation Status"
-    The `AsyncPeerConnection` class is currently under development. For peer connection management, see `AsyncPeerConnectionManager` below.
+Implementation: [ccbt/peer/async_peer_connection.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/peer/async_peer_connection.py)
 
 **Features:**
 - Request pipelining for high throughput: Deep request queues (16-64 outstanding requests)
@@ -1766,9 +1765,103 @@ ccbt download file.torrent --protocol-v2
 
 See [BEP 52 Guide](bep52.md) for comprehensive documentation and examples.
 
+---
+
+## Tor Onion Routing & v3 Hidden Services API
+
+See [Tor & Onion Anonymity](tor-anonymity.md) for operational guides and privacy mode semantics.
+
+### Tor v3 `.onion` Codec & Compact PEX (`ccbt.utils.onion`)
+
+::: ccbt.utils.onion
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Tor Anonymity Guard (`ccbt.security.tor_guard`)
+
+::: ccbt.security.tor_guard.TorAnonymityGuard
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Tor Stream Isolation & SOCKS5h Dialer (`ccbt.proxy.tor_dialer`)
+
+::: ccbt.proxy.tor_dialer.TorIsolationManager
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Async Tor ControlPort Client (`ccbt.proxy.tor_controller`)
+
+::: ccbt.proxy.tor_controller.TorController
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+---
+
+## P2P E2EE Messenger & Multiuser Chatrooms API
+
+See [P2P Messenger & Chatrooms](messenger.md) for cryptographic architecture, RBAC governance, and CLI/TUI workflows.
+
+### Sender-Key Ratchet & Envelope Cryptography (`ccbt.security.messaging`)
+
+::: ccbt.security.messaging.SenderKeyRatchetState
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Multiuser Room Genesis, Invites & RBAC (`ccbt.messenger.rooms`)
+
+::: ccbt.messenger.rooms
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Self-Hosted Tor `.onion` Room Hub (`ccbt.messenger.onion_hub`)
+
+::: ccbt.messenger.onion_hub.OnionRoomHub
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
+### Messenger Service Coordinator (`ccbt.messenger.service`)
+
+::: ccbt.messenger.service.P2PMessengerService
+    options:
+      show_source: true
+      show_root_heading: false
+      heading_level: 3
+      filters:
+        - "!^_"
+
 ## Additional Resources
 
 - [Getting Started](getting-started.md) - Quick start guide
+- [Tor & Onion Anonymity](tor-anonymity.md) - Zero-leak Tor routing & v3 hidden services
+- [P2P Messenger & Chatrooms](messenger.md) - 1:1 & multiuser E2EE messaging
 - [Configuration Guide](configuration.md) - Detailed configuration
 - [Performance Tuning](performance.md) - Performance optimization
 - [Monitoring](#monitoring) - Observability and metrics

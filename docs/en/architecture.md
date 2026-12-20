@@ -1,617 +1,144 @@
 # Architecture Overview
 
-This document provides a technical overview of ccBitTorrent's architecture, components, and data flow. For API details of the components listed here see [API Reference](API.md).
+ccBitTorrent is engineered around a fully asynchronous `asyncio` core combining **BitTorrent v1 & v2 (BEP 52)**, **BEP XET content-defined chunking**, **IPFS content addressing**, **zero-leak Tor onion routing & v3 hidden services**, **Authenticated Swarms**, and **multiuser End-to-End Encrypted (E2EE) chatrooms** behind a unified Local/Daemon execution layer.
 
-## Entry Points
+![ccBitTorrent — Layered Async System Architecture](../assets/screenshots/diagrams/system-architecture.png)
 
-ccBitTorrent provides multiple entry points for different use cases:
+---
 
-1. **Basic CLI (`ccbt`)**: Simple command-line interface for single torrent downloads
-   - Entry point: `ccbt/__main__.py:main`
-   - Usage: `python -m ccbt torrent.torrent` or `python -m ccbt "magnet:..."`
+## Core Architectural Principles
 
-2. **Enhanced CLI (`btbt`)**: Rich command-line interface with full session management
-   - Entry point: `ccbt/cli/main.py` — `main`
-   - Provides interactive commands, monitoring, daemon mode, and advanced configuration
+1. **Non-Blocking Async Concurrency**: All socket I/O, tracker announces, Kademlia DHT queries, SOCKS5h Tor circuit negotiations, and IPC WebSocket streams run on Python `asyncio` without blocking the event loop; CPU-bound SHA-1, SHA-256 Merkle, and keyed BLAKE3 verifications run in dedicated worker pools.
+2. **Unified Executor & Adapter Boundary (`ccbt/executor/`)**: Both the `btbt` CLI and the **Bitonic** Textual dashboard invoke typed executors (`TorrentExecutor`, `TorExecutor`, `MessengerExecutor`, `XetExecutor`, `IpfsExecutor`) backed by `SessionAdapter` (`LocalSessionAdapter` or `DaemonSessionAdapter`), ensuring 100% parity between standalone and background-daemon deployments.
+3. **Strict Separation of BEP 10 Extensions vs Standalone Protocols**:
+   - **BEP 10 Extensions (`ccbt/extensions/`)**: Operate inside BitTorrent peer wire connections (`ut_metadata`, `pex` including 34-byte `added.onion`, `fast`, `ssl`, `xet`, `messenger`).
+   - **Protocols (`ccbt/protocols/`)**: Manage independent transports and lifecycles (`BitTorrentProtocol`, `IPFSProtocol`, `WebTorrentProtocol`, `XetProtocol`, `HybridProtocol`).
+4. **Defense-in-Depth Privacy & Admission Gates**: Outbound and inbound network paths pass through `TorAnonymityGuard`, `TorIsolationManager`, and `swarm_auth_policy` before any swarm bytes are exchanged.
 
-3. **Terminal Dashboard (`bitonic`)**: Live, interactive terminal dashboard (TUI)
-   - Entry point: `ccbt/interface/terminal_dashboard.py` — `main`
-   - Real-time visualization of torrents, peers, and system metrics
-
-## System Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    ccBitTorrent Architecture                     │
-├─────────────────────────────────────────────────────────────────┤
-│  CLI Interface                                                  │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Basic     │ │ Interactive │ │  Dashboard   │              │
-│  │   Commands  │ │     CLI     │ │   (TUI)     │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Session Management                                             │
-│  ┌─────────────────────────────────────────────────────────────┐ │
-│  │              AsyncSessionManager                           │ │
-│  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │ │
-│  │  │   Config    │ │   Events    │ │  Checkpoint │          │ │
-│  │  │  Manager    │ │   System    │ │   Manager   │          │ │
-│  │  └─────────────┘ └─────────────┘ └─────────────┘          │ │
-│  └─────────────────────────────────────────────────────────────┘ │
-├─────────────────────────────────────────────────────────────────┤
-│  Core Components                                                │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │    Peer     │ │    Piece    │ │    Disk     │              │
-│  │  Connection │ │   Manager   │ │     I/O     │              │
-│  │  Manager    │ │             │ │   Manager   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Tracker   │ │     DHT     │ │  Metadata   │              │
-│  │   Client    │ │   Manager   │ │  Exchange   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Network Layer                                                  │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │    TCP      │ │     UDP     │ │   WebRTC    │              │
-│  │ Connections │ │  Trackers   │ │ (WebTorrent)│              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Monitoring & Observability                                     │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Metrics   │ │   Alerts    │ │   Tracing   │              │
-│  │  Collector  │ │   Manager   │ │   Manager   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-└─────────────────────────────────────────────────────────────────┘
-```
+---
 
 ## Core Components
 
-### Services Architecture
+### 1. Session Management (`ccbt/session/`)
 
-ccBitTorrent uses a service-oriented architecture with several core services:
-
-- **PeerService**: Manages peer connections and communication
-  - Implementation: `ccbt/services/peer_service.py`
-  - Tracks peer connections, bandwidth, and piece statistics
-  
-- **StorageService**: Manages file system operations with high-performance chunked writes
-  - Implementation: `ccbt/services/storage_service.py`
-  - Handles file creation, data read/write operations
-  
-- **TrackerService**: Manages tracker communication and health monitoring
-  - Implementation: `ccbt/services/tracker_service.py`
-  - Supports HTTP and UDP trackers with scrape support (BEP 48)
-
-All services inherit from the base `Service` class which provides lifecycle management, health checks, and state tracking.
-
-::: ccbt.services.base.Service
-
-### AsyncSessionManager
-
-The central orchestrator that manages the entire BitTorrent session. There is a **single implementation** in `ccbt/session/session.py`. The module `ccbt/session/async_main.py` is a compatibility shim that re-exports `AsyncSessionManager` (and `AsyncDownloadManager`, `download_magnet`, `download_torrent`, etc.) from `session.py` and `download_manager.py`; it does not define the class.
-
-The `AsyncSessionManager` class in `ccbt/session/session.py` includes:
-
-- `dht_client`: DHT client for peer discovery
-- `peer_service`: `PeerService` instance for managing peer connections
-- `queue_manager`: Torrent queue manager for prioritization
-- `nat_manager`: NAT traversal manager for port mapping
-- `private_torrents`: Set tracking private torrents (BEP 27)
-- `scrape_cache`: Cache for tracker scrape results (BEP 48)
-- `_task_supervisor`: `TaskSupervisor` for managing background task lifecycles
-- `torrent_addition_handler`: `TorrentAdditionHandler` for torrent addition workflow
-- `background_tasks`: `ManagerBackgroundTasks` for cleanup and metrics loops
-- `scrape_manager`: `ScrapeManager` for tracker scraping operations
-
-**Session modules** (in `ccbt/session/`): Session logic is split across controllers and helpers: `lifecycle.py`, `checkpointing.py`, `status_aggregation.py`, `announce.py`, `peers.py`, `peer_events.py`, `magnet_handling.py`, `dht_setup.py`, `download_startup.py`, `torrent_addition.py`, `manager_background.py`, `scrape.py`, `checkpoint_operations.py`, `manager_startup.py`, `metrics_status.py`, `download_manager.py`, and related XET/sync modules. See the [API Reference](API.md) for details.
+`AsyncSessionManager` coordinates multi-torrent lifecycles, shared connection pools, global/per-torrent token-bucket rate limiters, background checkpoints, hot-reloaded configuration, Prometheus metrics, and protocol/extension startup.
 
 ::: ccbt.session.session.AsyncSessionManager
+    options:
+      show_root_heading: false
+      heading_level: 4
+      members: false
 
-**Responsibilities:**
-- Torrent lifecycle management (delegated to `TorrentAdditionHandler`)
-- Peer connection coordination via `PeerService`
-- Protocol management (`BitTorrentProtocol`, `IPFSProtocol`)
-- Resource allocation and limits
-- Event dispatching through `EventBus`
-- Checkpoint management (delegated to `CheckpointOperations`)
-- DHT client management
-- Queue management for torrent prioritization
-- NAT traversal via `NATManager`
-- Tracker scraping (delegated to `ScrapeManager`)
-- Background task supervision via `TaskSupervisor`
+Each swarm is encapsulated in an `AsyncTorrentSession` paired with `AsyncDownloadManager`, `AsyncPieceManager`, `FileSelectionManager`, and `CheckpointManager`.
 
-### AsyncTorrentSession
+### 2. End-to-End Download & Verification Pipeline
 
-Represents one active torrent's lifecycle with async operations. The session uses a controller-based architecture with dependency injection via `SessionContext`.
+![Async Swarm Discovery, Pipelined Transfer & Verification Flow](../assets/screenshots/diagrams/download-pipeline.png)
 
-**Key Components:**
-- `_task_supervisor`: `TaskSupervisor` for managing background task lifecycles
-- `ctx`: `SessionContext` - Dependency injection container for session components
-- `lifecycle_controller`: `LifecycleController` - Manages start/pause/resume/stop sequencing
-- `status_aggregator`: `StatusAggregator` - Collects and aggregates torrent status
-- `checkpoint_controller`: `CheckpointController` - Handles checkpoint save/load with batching
-- `checkpoint_manager`: `CheckpointManager` - Manages checkpoint persistence
-- `piece_manager`: `AsyncPieceManager` - Manages piece downloading and verification
-- `peer_manager`: `AsyncPeerManager` - Manages peer connections
-- `download_manager`: `AsyncDownloadManager` - Manages download operations
-- `file_selection_manager`: `FileSelectionManager` - Manages file selection for partial downloads
+- **Discovery (`ccbt/discovery/`)**: Parallel HTTP/HTTPS/UDP/`.onion` tracker announces (`AsyncTrackerClient`), Kademlia DHT iterative lookups (`AsyncDHTClient`), and BEP 11 Peer Exchange (`AsyncPEXManager`).
+- **Pipelined Peer Pool (`ccbt/peer/`)**: `AsyncPeerConnectionManager` maintains 16–64 pipelined 16 KiB block requests per peer with tit-for-tat + optimistic unchoking and optional TLS peer wrapping (`SSLPeerConnection`).
+- **Piece Scheduling (`ccbt/piece/`)**: `AsyncPieceManager` implements **Rarest-First**, **Sequential / Streaming**, and **Endgame** duplicate block scheduling alongside parallel multi-peer `ut_metadata` exchange (`AsyncMetadataExchange`).
+- **Disk I/O & Checkpoints (`ccbt/storage/`)**: File preallocation, write batching, ring-buffer staging, optional `mmap`, and crash-safe resume checkpoints.
 
-**SessionContext Pattern:**
+---
 
-The `SessionContext` provides dependency injection for session components, allowing controllers to access shared state without tight coupling:
+## Tor Anonymity, Stream Isolation & v3 Onion Services
 
-```python
-class SessionContext:
-    """Dependency injection container for session components."""
-    config: Any
-    torrent_data: dict[str, Any] | TorrentInfoModel
-    output_dir: Path
-    info: TorrentInfo
-    session_manager: AsyncSessionManager | None
-    logger: logging.Logger
-    piece_manager: PieceManagerProtocol | None
-    peer_manager: PeerManagerProtocol | None
-    tracker: AsyncTrackerClient | None
-    dht_client: AsyncDHTClient | None
-    checkpoint_manager: CheckpointManager | None
-    download_manager: AsyncDownloadManager | None
-    file_selection_manager: FileSelectionManager | None
-```
+![Tor Onion Routing, Zero-Leak Guard & v3 Hidden Service Architecture](../assets/screenshots/diagrams/tor-onion-architecture.png)
 
-Controllers receive the `SessionContext` in their constructors, providing access to all necessary dependencies without direct references to the session object.
+- **`TorAnonymityGuard` (`ccbt/security/tor_guard.py`)**: Enforces `tor_strict`, `tor_onion_only`, and `tor_hybrid` postures. In strict modes it hard-blocks UDP trackers, Mainline DHT, uTP, LPD, UPnP/NAT-PMP, WebRTC, and loopback/link-local SSRF tracker redirects; strips identifying `User-Agent` headers; sanitizes tracker `ip=` parameters; and forces local TCP listeners onto `127.0.0.1` exclusively when `.onion` seeding is enabled.
+- **`TorIsolationManager` & `open_proxied_stream` (`ccbt/proxy/tor_dialer.py`)**: Routes TCP connections through SOCKS5h (`rdns=True`) using BLAKE3-derived per-swarm/per-room `IsolateSOCKSAuth` credentials so Tor isolates circuits across unrelated swarms and chatrooms.
+- **`TorController` (`ccbt/proxy/tor_controller.py`)**: Async Tor ControlPort client supporting `PROTOCOLINFO 1`, constant-time HMAC `SAFECOOKIE` / `COOKIE` / `HASHEDPASSWORD` authentication, `ADD_ONION` / `DEL_ONION` v3 hidden service lifecycle, and `SIGNAL NEWNYM` circuit rotation.
+- **v3 `.onion` Codec & Compact PEX (`ccbt/utils/onion.py`, `ccbt/extensions/pex.py`)**: Validates 56-char base32 v3 `.onion` addresses (`rend-spec-v3.txt` SHA3-256 checksum), rejects legacy v2 addresses, and exchanges 34-byte compact `.onion` peer descriptors (`added.onion` / `dropped.onion`) with strict clearnet/onion isolation.
 
-#### Session Orchestration
+See the [Tor & Onion Anonymity Guide](tor-anonymity.md) for operational setup.
 
-The session management follows a delegation pattern where `AsyncSessionManager` orchestrates operations and delegates to specialized controllers. This modular architecture improves maintainability, testability, and separation of concerns.
+---
 
-**Core Infrastructure** (under `ccbt/session/`):
-- `models.py`: `SessionContext` - Dependency injection container for session components
-- `tasks.py`: `TaskSupervisor` - Manages lifecycle of background asyncio tasks with cancellation and error handling
+## Multiuser E2EE Messenger & Self-Hosted `.onion` Room Hubs
 
-**Session-Level Controllers** (per `AsyncTorrentSession`):
-- `lifecycle.py`: `LifecycleController` - Manages start/pause/resume/stop sequencing
-- `checkpointing.py`: `CheckpointController` - Checkpoint save/load operations with batching and fast resume support
-- `status_aggregation.py`: `StatusAggregator` - Collects and aggregates torrent status from multiple sources
-- `announce.py`: `AnnounceLoop` - Tracker announcement coordination with adaptive intervals
-- `metrics_status.py`: `StatusLoop` - Background status monitoring and metrics emission
-- `peer_events.py`: `PeerEventsBinder` - Consistent event binding for peer and piece managers
-- `magnet_handling.py`: `MagnetHandler` - Magnet link file selection and metadata operations (BEP 53)
-- `fast_resume.py`: `FastResumeLoader` - Fast resume data loading, validation, migration, and integrity verification
+![Multiuser E2EE Chatrooms, Sender-Key Ratchet & Blind .onion Hub](../assets/screenshots/diagrams/messenger-e2ee-rooms.png)
 
-**Manager-Level Controllers** (per `AsyncSessionManager`):
-- `torrent_addition.py`: `TorrentAdditionHandler` - Torrent addition workflow with queue integration and error recovery
-- `manager_background.py`: `ManagerBackgroundTasks` - Background tasks for cleanup and metrics collection
-- `scrape.py`: `ScrapeManager` - Tracker scraping operations with caching (BEP 48)
-- `checkpoint_operations.py`: `CheckpointOperations` - Manager-level checkpoint operations (list, find, validate, cleanup)
-- `manager_startup.py`: Component startup sequence coordination
+- **Cryptographic Primitives (`ccbt/security/messaging.py`)**: Ed25519 identity keys, X25519 key agreement, `SecureEnvelopeV2` (binding `epoch` and causal `parents` into AAD + signatures), unbounded O(1) `SenderKeyRatchetState` erasing consumed step keys for intra-epoch forward secrecy (`MAX_SKIPPED_KEYS = 512`), and `derive_blind_room_tag` so relays and kicked ex-members cannot correlate or poll rotated epochs.
+- **Room Governance & Anti-Entropy DAG (`ccbt/messenger/rooms.py`, `ccbt/messenger/service.py`)**: Signed `RoomGenesis` & `ccbt-room://` invites, RBAC (`owner`, `admin`, `moderator`, `member`, `readonly`, `banned`), automatic post-compromise key/epoch/tag rotation on `kick_member` / `ban_member`, threaded replies, edits, cryptographic redactions, reactions, pins, signed `MSG_PRESENCE`, `MSG_SYNC_REQ`/`MSG_SYNC_RESP` DAG reconciliation, and custom-XET-magic-isolated `join_swarm_room`.
+- **`OnionRoomHub` (`ccbt/messenger/onion_hub.py`)**: Zero-trust `/v1/mailbox/{blind_tag}` ciphertext store hosted over a Tor v3 hidden service.
 
-**Peer Management Controllers**:
-- `peers.py`: 
-  - `PeerManagerInitializer` - Peer manager creation and callback wiring
-  - `PeerConnectionHelper` - Centralized peer connection logic with deduplication
-  - `PexBinder` - PEX (Peer Exchange) setup and binding (BEP 11)
-- `dht_setup.py`: DHT discovery setup and metadata exchange for magnet links
-- `download_startup.py`: Download initialization flow
+See the [P2P Messenger & Chatrooms Guide](messenger.md) for full workflows.
 
-**Command Executor** (`ccbt/executor/`):
-- `executor.py`: `UnifiedCommandExecutor` routes commands to domain executors
-- `manager.py`: `ExecutorManager` ensures single executor instance per session manager
-- Domain executors: `TorrentExecutor`, `FileExecutor`, `QueueExecutor`, `NATExecutor`, `ScrapeExecutor`, `ConfigExecutor`, `ProtocolExecutor`, `SessionExecutor`, `SecurityExecutor`, `XetExecutor`
-- `session_adapter.py`: `LocalSessionAdapter` and `DaemonSessionAdapter` for CLI/daemon communication
+---
 
-**Consensus Module** (`ccbt/consensus/`):
-- `raft.py`: Raft consensus for XET folder sync (supported; claim registry gate G9 passed)
+## Event Bus, Configuration & Observability
 
-- `byzantine.py`: Byzantine fault tolerance for distributed consensus
-- `raft_state.py`: Raft state machine management
+### Event System (`ccbt/utils/events.py`)
 
-The executor pattern provides a unified interface for both CLI and daemon command execution, ensuring consistent behavior across execution contexts.
-
-### Peer Connection Manager
-
-Handles all peer connections with advanced pipelining. The `AsyncPeerConnectionManager` manages individual peer connections for a torrent session.
-
-::: ccbt.peer.async_peer_connection.AsyncPeerConnectionManager
-
-**Features:**
-- Async TCP connections
-- Request pipelining (16-64 outstanding requests)
-- Adaptive block sizing
-- Connection pooling
-- Choking/unchoking algorithms
-- BitTorrent protocol handshake
-- Extension protocol support (Fast, PEX, DHT, WebSeed, SSL, XET)
-
-### Piece Manager
-
-Implements advanced piece selection algorithms. The `AsyncPieceManager` coordinates piece downloading, verification, and completion tracking.
-
-::: ccbt.piece.async_piece_manager.AsyncPieceManager
-
-**Algorithms:**
-- **Rarest-First**: Optimal swarm health
-- **Sequential**: For streaming media
-- **Round-Robin**: Simple fallback
-- **Endgame Mode**: Duplicate requests for completion
-- File selection support for partial downloads
-
-### Disk I/O Manager
-
-Optimized disk operations with multiple strategies. The disk I/O system is initialized via `init_disk_io()` and managed through the session manager.
-
-::: ccbt.storage.disk_io.DiskIOManager
-
-**Optimizations:**
-- File preallocation (sparse/full)
-- Write batching and buffering
-- Memory-mapped I/O
-- io_uring support (Linux)
-- Direct I/O for high-performance storage
-- Parallel hash verification
-- Checkpoint management for resume capability
-
-## Data Flow
-
-### Download Process
-
-```
-1. Torrent Loading
-   ┌─────────────┐
-   │ Torrent File│ ──┐
-   │ or Magnet   │   │
-   └─────────────┘   │
-                     │
-2. Tracker Announce  │
-   ┌─────────────┐   │
-   │   Tracker  │ ◄──┘
-   │   Client   │
-   └─────────────┘
-           │
-           ▼
-3. Peer Discovery
-   ┌─────────────┐
-   │    DHT     │
-   │   Manager  │
-   └─────────────┘
-           │
-           ▼
-4. Peer Connections
-   ┌─────────────┐
-   │    Peer    │
-   │ Connection │
-   │   Manager  │
-   └─────────────┘
-           │
-           ▼
-5. Piece Selection
-   ┌─────────────┐
-   │    Piece    │
-   │   Manager   │
-   └─────────────┘
-           │
-           ▼
-6. Data Transfer
-   ┌─────────────┐
-   │    Disk     │
-   │     I/O     │
-   │   Manager   │
-   └─────────────┘
-```
-
-### Event System
-
-The system uses an event-driven architecture for loose coupling. Events are emitted through the global `EventBus` and can be subscribed to by any component.
-
-The event system includes comprehensive event types:
-
-The `EventType` enum defines all system events (peer, piece, torrent, tracker, DHT, protocol, extension, security). Events are emitted via the global event bus and `emit_event()`.
+Components communicate loosely through the async `EventBus` and `EventType` taxonomy:
 
 ::: ccbt.utils.events.EventType
+
 ::: ccbt.utils.events.EventBus
 
-## Configuration System
+### Hierarchical Configuration (`ccbt/config/config.py`)
 
-### Hierarchical Configuration
-
-Configuration is managed by `ConfigManager` which loads settings from multiple sources in priority order.
-
-The `ConfigManager` class handles configuration loading, validation, and hot-reload. It searches for configuration files in standard locations and supports encrypted proxy passwords.
+`ConfigManager` merges defaults, `ccbt.toml`, `CCBT_*` environment variables, CLI flags, and per-torrent overrides with live file-watcher hot reload:
 
 ::: ccbt.config.config.ConfigManager
 
-**Configuration Sources (in order):**
-1. Default values (from Pydantic models)
-2. Configuration file (`ccbt.toml` in current directory, `~/.config/ccbt/ccbt.toml`, or `~/.ccbt.toml`)
-3. Environment variables (`CCBT_*`)
-4. CLI arguments
-5. Per-torrent overrides
-
-### Hot Reload
-
-The `ConfigManager` supports hot-reload of configuration files without restarting the application. Hot-reload is automatically started when a config file is detected.
-
-## Monitoring and Observability
-
-### Metrics Collection
-
-Metrics collection is initialized via `init_metrics()` and provides Prometheus-compatible metrics.
+### Metrics, Alerting & Tracing (`ccbt/monitoring/`)
 
 ::: ccbt.monitoring.metrics_collector.MetricsCollector
 
-Metrics are initialized in the session manager's `start()` method and can be accessed via `session.metrics` if enabled in configuration.
-
-### Alert System
-
-The alert system provides rule-based alerting for various system conditions.
-
 ::: ccbt.monitoring.alert_manager.AlertManager
-
-### Tracing
-
-Distributed tracing support for performance analysis and debugging.
 
 ::: ccbt.monitoring.tracing.TracingManager
 
-## Security Features
+### Security, Authenticated Swarms & Rate Limiting (`ccbt/security/`) {#security-features}
 
-### Security Manager
-
-The `SecurityManager` provides comprehensive security features including IP filtering, peer validation, rate limiting, and anomaly detection.
+In addition to `TorAnonymityGuard` and E2EE messaging, `SecurityManager` coordinates IP blacklists, anomaly scoring, adaptive rate limiting, and **Authenticated Swarm Admission** ([ADR-0006](architecture/authenticated-swarms-adr.md)):
 
 ::: ccbt.security.security_manager.SecurityManager
 
-The security manager is initialized in the session manager's `start()` method and can load IP filters from configuration.
-
-### Peer Validation
-
-Peer validation is handled by the `PeerValidator` which checks for blocked IPs and suspicious behavior patterns.
-
 ::: ccbt.security.peer_validator.PeerValidator
-
-### Rate Limiting
-
-Adaptive rate limiting for bandwidth management is provided by the `RateLimiter` and `AdaptiveLimiter` (ML-based).
 
 ::: ccbt.security.rate_limiter.RateLimiter
 
-## Extensibility
+---
 
-### Plugin System
+## Extensibility & IPFS Protocol Integration
 
-The plugin system allows for optional plugins and extensions to be registered and managed.
+### Plugin & Extension Managers
 
 ::: ccbt.plugins.base.PluginManager
 
-Plugins can be registered with the `PluginManager` and provide hooks for various system events.
+### IPFS Protocol Architecture (`ccbt/protocols/ipfs.py`)
 
-### Protocol Extensions
+![IPFS Protocol Integration & Embedded Content-Addressed Fallback](../assets/screenshots/diagrams/ipfs-integration.png)
 
-BitTorrent protocol extensions are managed by the `ExtensionManager` which handles Fast Extension, PEX, DHT, WebSeed, SSL, and XET extensions.
+The IPFS integration registers `IPFSProtocol` inside `ProtocolManager` during `AsyncSessionManager.start()` with graceful fallback when an external Kubo daemon is absent:
 
-The `ExtensionManager` initializes all supported BitTorrent extensions (Protocol, SSL, Fast, PEX, DHT). Each extension is registered with its capabilities and status.
-
-::: ccbt.extensions.manager.ExtensionManager
-
-### Protocol Manager
-
-The `ProtocolManager` manages multiple protocols (BitTorrent, IPFS, WebTorrent, XET, Hybrid) with circuit breaker support and performance tracking.
-
-The `ProtocolManager` manages multiple protocols with circuit breaker support, performance tracking, and automatic event emission. For BitTorrent v2 (BEP 52) and protocol details see [BEP 52](bep52.md).
-
-::: ccbt.protocols.base.ProtocolManager
-
-## Performance Optimizations
-
-### Async/Await Throughout
-
-All I/O operations are asynchronous:
-- Network operations
-- Disk I/O
-- Hash verification
-- Configuration loading
-
-### Memory Management
-
-- Zero-copy message handling where possible
-- Ring buffers for high-throughput scenarios
-- Memory-mapped file I/O
-- Efficient data structures
-
-### Connection Pooling
-
-Connection pooling is implemented in the peer connection layer to efficiently reuse TCP connections and manage connection limits.
-
-::: ccbt.peer.connection_pool.PeerConnectionPool
-
-## Testing Architecture
-
-### Test Categories
-
-- **Unit Tests**: Individual component testing
-- **Integration Tests**: Component interaction testing
-- **Performance Tests**: Benchmarking and profiling
-- **Chaos Tests**: Fault injection and resilience testing
-
-### Test Utilities
-
-Test utilities and mocks are available in the `tests/` directory for unit, integration, property, and performance testing.
-
-## Future Architecture Considerations
-
-### Scalability
-
-- Horizontal scaling with multiple session managers
-- Distributed peer discovery
-- Load balancing across instances
-
-### Cloud Integration
-
-- Cloud storage backends
-- Serverless deployment options
-- Container orchestration
-
-### Advanced Features
-
-- Machine learning for peer selection
-- Blockchain-based peer discovery
-- **IPFS integration** (Implemented)
-- WebTorrent compatibility
-
-## IPFS Protocol Integration
-
-### Architecture Overview
-
-The IPFS protocol integration provides decentralized content addressing and peer-to-peer networking capabilities through an IPFS daemon.
-
-### Integration Points
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    IPFS Protocol Integration                  │
-├─────────────────────────────────────────────────────────────┤
-│  Session Manager                                             │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │         AsyncSessionManager                           │  │
-│  │  ┌─────────────────────────────────────────────────┐ │  │
-│  │  │         ProtocolManager                         │ │  │
-│  │  │  ┌──────────────┐  ┌──────────────┐           │ │  │
-│  │  │  │ BitTorrent   │  │    IPFS      │           │ │  │
-│  │  │  │  Protocol    │  │  Protocol    │           │ │  │
-│  │  │  └──────────────┘  └──────────────┘           │ │  │
-│  │  └─────────────────────────────────────────────────┘ │  │
-│  └───────────────────────────────────────────────────────┘  │
-├─────────────────────────────────────────────────────────────┤
-│  IPFS Protocol                                               │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │   HTTP API   │  │   Pubsub     │  │     DHT      │     │
-│  │  Client      │  │  Messaging   │  │  Discovery   │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘     │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │   Content    │  │   Gateway    │  │   Pinning    │     │
-│  │  Operations  │  │   Fallback   │  │   Manager    │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘     │
-├─────────────────────────────────────────────────────────────┤
-│  IPFS Daemon (External)                                      │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │  IPFS Node (libp2p, Bitswap, DHT, Gateway)          │  │
-│  └───────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Protocol Lifecycle
-
-1. **Initialization**: Protocol created and registered in `ProtocolManager`
-2. **Connection**: `start()` connects to IPFS daemon via HTTP API
-3. **Verification**: Node ID queried to verify connection
-4. **Operation**: Content operations, peer connections, messaging
-5. **Cleanup**: `stop()` disconnects and cleans up resources
-
-### Session Manager Integration
-
-The IPFS protocol is automatically registered during session manager startup if enabled in configuration. The protocol is registered with the protocol manager and started, with graceful error handling that doesn't prevent session startup if IPFS is unavailable.
+1. **Kubo HTTP RPC + Async Offloading**: Performs `add`, `cat`, `pin/add`, `pin/rm`, `dht/findprovs`, and pubsub operations with connection pooling and TTL stats caching.
+2. **Embedded Local CIDv1 Store (`ccbt/storage/ipfs_store.py`)**: Computes deterministic SHA-256 raw CIDv1 identifiers locally and serves fallback content when offline.
+3. **Gateway Fallback & Torrent-to-IPFS Conversion**: Fetches immutable CIDs from configured HTTPS gateways (`ipfs.io`, `dweb.link`) and supports converting torrent metadata/piece manifests into pinned IPFS DAGs.
 
 ::: ccbt.protocols.ipfs.IPFSProtocol
 
-### Content Addressing
+---
 
-IPFS uses Content Identifiers (CIDs) for immutable content addressing:
+## Source Tree Map
 
-- **CIDv0**: Base58-encoded, legacy format (e.g., `Qm...`)
-- **CIDv1**: Multibase-encoded, modern format (e.g., `bafybei...`)
-- Content is addressed by its cryptographic hash
-- Same content always produces the same CID
-
-### Torrent-to-IPFS Conversion
-
-Torrents can be converted to IPFS content:
-
-1. Torrent metadata serialized to JSON
-2. Metadata added to IPFS, generating CID
-3. Piece hashes referenced as blocks
-4. Content automatically pinned if configured
-
-### Peer Communication
-
-- **Pubsub**: Topic-based messaging (`/ccbt/peer/{peer_id}`)
-- **Multiaddr**: Standard format for peer addresses
-- **DHT**: Distributed hash table for peer discovery
-- **Message Queues**: Per-peer queues for reliable delivery
-
-### Content Operations
-
-- **Add**: Content added to IPFS, returns CID
-- **Get**: Content retrieved by CID
-- **Pin**: Content pinned to prevent garbage collection
-- **Unpin**: Content unpinned, may be garbage collected
-- **Stats**: Content statistics (size, blocks, links)
-
-### Configuration
-
-IPFS configuration is part of the main `Config` model. See the configuration documentation for details on IPFS settings.
-
-### Error Handling
-
-- Connection failures: Automatic retry with exponential backoff
-- Timeouts: Configurable per-operation timeouts
-- Daemon unavailable: Graceful degradation, protocol remains registered
-- Content not found: Returns `None`, logs warning
-
-### Performance Considerations
-
-- **Async Operations**: All IPFS API calls use `asyncio.to_thread` to avoid blocking
-- **Caching**: Discovery results and content stats cached with TTL
-- **Gateway Fallback**: Public gateways used if daemon unavailable
-- **Connection Pooling**: Reuses HTTP connections to IPFS daemon
-
-### Sequence Diagram
-
-```
-Session Manager          IPFS Protocol          IPFS Daemon
-     │                         │                      │
-     │  start()                │                      │
-     ├────────────────────────>│                      │
-     │                         │  connect()           │
-     │                         ├─────────────────────>│
-     │                         │  id()                │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │                         │                      │
-     │  add_content()           │                      │
-     ├────────────────────────>│  add_bytes()         │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │  <CID>                  │                      │
-     │<────────────────────────┤                      │
-     │                         │                      │
-     │  get_content(CID)       │                      │
-     ├────────────────────────>│  cat(CID)            │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │  <content>               │                      │
-     │<────────────────────────┤                      │
-     │                         │                      │
-     │  stop()                  │                      │
-     ├────────────────────────>│  close()             │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │                         │                      │
-```
-
-### Document map
-
-| Topic | Location |
-|-------|----------|
-| Core (bencode, magnet, torrent parsing) | `ccbt/core/` |
-| Session (manager, torrent session, controllers) | `ccbt/session/` |
-| Peer connections and pool | `ccbt/peer/` |
-| Piece and metadata exchange | `ccbt/piece/` |
-| Storage and disk I/O | `ccbt/storage/` |
-| Discovery (trackers, DHT, PEX) | `ccbt/discovery/` |
-| Protocols (BitTorrent, IPFS, etc.) | `ccbt/protocols/` |
-| Command executor (CLI/daemon routing) | `ccbt/executor/` |
-| Consensus (XET Raft/Byzantine) | `ccbt/consensus/` |
-| Configuration | `ccbt/config/` |
-| CLI and dashboard | `ccbt/cli/`, `ccbt/interface/` |
-| Monitoring and security | `ccbt/monitoring/`, `ccbt/security/` |
-
-For more detailed information about specific components, see the [API Reference](API.md) and source code.
+| Subsystem | Package Location |
+| :--- | :--- |
+| Core codecs (`bencode`, `magnet`, `torrent`) | `ccbt/core/` |
+| Session orchestration & download controllers | `ccbt/session/` |
+| Peer wire connections, TLS & connection pool | `ccbt/peer/` |
+| Piece selection, BEP 52 v2 & `ut_metadata` | `ccbt/piece/` |
+| Disk I/O, ring buffers, checkpoints & IPFS store | `ccbt/storage/` |
+| Trackers (HTTP/UDP/`.onion`), DHT & PEX | `ccbt/discovery/` |
+| BEP 10 wire extensions (`xet`, `pex`, `ssl`, `messenger`) | `ccbt/extensions/` |
+| Standalone protocols (`bittorrent`, `ipfs`, `xet`, `webtorrent`) | `ccbt/protocols/` |
+| Tor SOCKS5h dialer, `IsolateSOCKSAuth` & ControlPort | `ccbt/proxy/` |
+| `TorAnonymityGuard`, E2EE ratchets & Authenticated Swarms | `ccbt/security/`, `ccbt/utils/onion.py` |
+| Multiuser E2EE rooms, `OnionRoomHub`, relays & SQLite store | `ccbt/messenger/` |
+| Unified CLI/TUI command executors & `SessionAdapter` | `ccbt/executor/` |
+| Daemon IPC server, client & WebSocket event stream | `ccbt/daemon/` |
+| `btbt` / `ccbt` CLI & **Bitonic** Textual dashboard | `ccbt/cli/`, `ccbt/interface/` |
+| Prometheus metrics, rule-based alerts & tracing | `ccbt/monitoring/` |

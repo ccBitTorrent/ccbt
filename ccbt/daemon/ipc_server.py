@@ -845,6 +845,12 @@ class IPCServer:
         self.app.router.add_post(
             f"{API_BASE_PATH}/msg/rooms", self._handle_msg_create_room
         )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/rooms/action", self._handle_msg_room_action
+        )
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/msg/messages/action", self._handle_msg_message_action
+        )
         self.app.router.add_post(f"{API_BASE_PATH}/msg/send", self._handle_msg_send)
         self.app.router.add_post(
             f"{API_BASE_PATH}/msg/attachments/send",
@@ -880,6 +886,19 @@ class IPCServer:
         )
         self.app.router.add_post(
             f"{API_BASE_PATH}/msg/relay", self._handle_msg_configure_relay
+        )
+
+        # Tor Hidden Services & Onion Routing endpoints
+        self.app.router.add_get(f"{API_BASE_PATH}/tor/status", self._handle_tor_status)
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/tor/config", self._handle_tor_configure
+        )
+        self.app.router.add_post(f"{API_BASE_PATH}/tor/newnym", self._handle_tor_newnym)
+        self.app.router.add_post(
+            f"{API_BASE_PATH}/tor/onion", self._handle_tor_add_onion
+        )
+        self.app.router.add_delete(
+            f"{API_BASE_PATH}/tor/onion/{{service_id}}", self._handle_tor_remove_onion
         )
 
         # Security endpoints
@@ -5485,7 +5504,62 @@ class IPCServer:
             name=data.get("name", ""),
             members=data.get("members"),
             workspace_id=data.get("workspace_id"),
+            room_type=data.get("room_type", "group"),
+            topic=data.get("topic", ""),
+            relay_urls=data.get("relay_urls"),
+            onion_hub_url=data.get("onion_hub_url"),
+            host_onion_hub=bool(data.get("host_onion_hub", False)),
+            info_hash_hex=data.get("info_hash_hex"),
         )
+
+    async def _handle_msg_room_action(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/rooms/action."""
+        data = dict(await request.json())
+        action = str(data.pop("action", "")).strip()
+        cmd_map = {
+            "info": "msg.room_info",
+            "invite": "msg.room_invite",
+            "join": "msg.room_join",
+            "join_swarm": "msg.room_join_swarm",
+            "leave": "msg.room_leave",
+            "kick": "msg.room_kick",
+            "ban": "msg.room_ban",
+            "set_role": "msg.room_set_role",
+            "rotate_keys": "msg.room_rotate_keys",
+            "set_topic": "msg.room_set_topic",
+            "sync": "msg.room_sync",
+        }
+        cmd = cmd_map.get(action)
+        if not cmd:
+            return web.json_response(  # type: ignore[attr-defined]
+                ErrorResponse(
+                    error=f"Unknown room action: {action}", code="MSG_ROOM_ERROR"
+                ).model_dump(),
+                status=400,
+            )
+        return await self._run_msg_or_xet_executor(cmd, code="MSG_ROOM_ERROR", **data)
+
+    async def _handle_msg_message_action(self, request: Request) -> Response:
+        """Handle POST /api/v1/msg/messages/action."""
+        data = dict(await request.json())
+        action = str(data.pop("action", "")).strip()
+        cmd_map = {
+            "edit": "msg.edit",
+            "redact": "msg.redact",
+            "react": "msg.react",
+            "pin": "msg.pin",
+            "presence": "msg.presence",
+            "get_presence": "msg.room_presence",
+        }
+        cmd = cmd_map.get(action)
+        if not cmd:
+            return web.json_response(  # type: ignore[attr-defined]
+                ErrorResponse(
+                    error=f"Unknown message action: {action}", code="MSG_ACTION_ERROR"
+                ).model_dump(),
+                status=400,
+            )
+        return await self._run_msg_or_xet_executor(cmd, code="MSG_ACTION_ERROR", **data)
 
     async def _handle_msg_send(self, request: Request) -> Response:
         """Handle POST /api/v1/msg/send."""
@@ -5587,6 +5661,38 @@ class IPCServer:
             enable_dht_offline_inbox=data.get("enable_dht_offline_inbox"),
             offline_store_backend=data.get("offline_store_backend"),
             offline_ttl_seconds=data.get("offline_ttl_seconds"),
+        )
+
+    async def _handle_tor_status(self, _request: Request) -> Response:
+        """Handle GET /api/v1/tor/status."""
+        return await self._run_msg_or_xet_executor("tor.status", code="TOR_ERROR")
+
+    async def _handle_tor_configure(self, request: Request) -> Response:
+        """Handle POST /api/v1/tor/config."""
+        data = dict(await request.json())
+        return await self._run_msg_or_xet_executor(
+            "tor.configure", code="TOR_ERROR", **data
+        )
+
+    async def _handle_tor_newnym(self, request: Request) -> Response:
+        """Handle POST /api/v1/tor/newnym."""
+        data = dict(await request.json())
+        return await self._run_msg_or_xet_executor(
+            "tor.newnym", code="TOR_ERROR", force=bool(data.get("force", False))
+        )
+
+    async def _handle_tor_add_onion(self, request: Request) -> Response:
+        """Handle POST /api/v1/tor/onion."""
+        data = dict(await request.json())
+        return await self._run_msg_or_xet_executor(
+            "tor.add_onion", code="TOR_ERROR", **data
+        )
+
+    async def _handle_tor_remove_onion(self, request: Request) -> Response:
+        """Handle DELETE /api/v1/tor/onion/{service_id}."""
+        svc_id = request.match_info.get("service_id", "")
+        return await self._run_msg_or_xet_executor(
+            "tor.remove_onion", code="TOR_ERROR", service_id=svc_id
         )
 
     # Session Handlers

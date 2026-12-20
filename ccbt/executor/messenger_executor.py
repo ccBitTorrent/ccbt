@@ -61,20 +61,147 @@ class MessengerExecutor(CommandExecutor):
                 )
             if command == "msg.room_create":
                 name = str(args[0] if args else kwargs.get("name", "")).strip()
-                members = kwargs.get("members")
-                workspace_id = kwargs.get("workspace_id")
                 return CommandResult(
                     success=True,
                     data=await self.adapter.msg_create_room(
                         name=name,
-                        members=members,
-                        workspace_id=workspace_id,
+                        members=kwargs.get("members"),
+                        workspace_id=kwargs.get("workspace_id"),
+                        room_type=str(kwargs.get("room_type", "group")),
+                        topic=str(kwargs.get("topic", "")),
+                        relay_urls=kwargs.get("relay_urls"),
+                        onion_hub_url=kwargs.get("onion_hub_url"),
+                        host_onion_hub=bool(kwargs.get("host_onion_hub", False)),
+                        info_hash_hex=kwargs.get("info_hash_hex"),
                     ),
                 )
             if command == "msg.room_list":
                 return CommandResult(
                     success=True,
                     data={"rooms": await self.adapter.msg_list_rooms()},
+                )
+            if command == "msg.room_info":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action("info", room_id=room_id),
+                )
+            if command == "msg.room_invite":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "invite",
+                        room_id=room_id,
+                        role=str(kwargs.get("role", "member")),
+                        ttl_seconds=int(kwargs.get("ttl_seconds", 604800)),
+                    ),
+                )
+            if command == "msg.room_join":
+                invite_uri = str(
+                    args[0] if args else kwargs.get("invite_uri", "")
+                ).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "join",
+                        invite_uri=invite_uri,
+                        nickname=str(kwargs.get("nickname", "")),
+                    ),
+                )
+            if command == "msg.room_join_swarm":
+                swarm_id = str(args[0] if args else kwargs.get("swarm_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "join_swarm",
+                        swarm_id=swarm_id,
+                        name=str(kwargs.get("name", "")),
+                        workspace_id=kwargs.get("workspace_id"),
+                        info_hash_hex=kwargs.get("info_hash_hex"),
+                        nickname=str(kwargs.get("nickname", "")),
+                        relay_urls=kwargs.get("relay_urls"),
+                    ),
+                )
+            if command == "msg.room_leave":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "leave",
+                        room_id=room_id,
+                        purge_local=bool(kwargs.get("purge_local", False)),
+                    ),
+                )
+            if command == "msg.room_kick":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                target_pk = str(
+                    args[1] if len(args) > 1 else kwargs.get("target_pk", "")
+                ).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "kick",
+                        room_id=room_id,
+                        target_pk=target_pk,
+                        reason=str(kwargs.get("reason", "")),
+                    ),
+                )
+            if command == "msg.room_ban":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                target_pk = str(
+                    args[1] if len(args) > 1 else kwargs.get("target_pk", "")
+                ).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "ban",
+                        room_id=room_id,
+                        target_pk=target_pk,
+                        reason=str(kwargs.get("reason", "")),
+                    ),
+                )
+            if command == "msg.room_set_role":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                target_pk = str(
+                    args[1] if len(args) > 1 else kwargs.get("target_pk", "")
+                ).strip()
+                new_role = str(
+                    args[2] if len(args) > 2 else kwargs.get("new_role", "member")
+                ).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "set_role",
+                        room_id=room_id,
+                        target_pk=target_pk,
+                        new_role=new_role,
+                    ),
+                )
+            if command == "msg.room_rotate_keys":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "rotate_keys", room_id=room_id
+                    ),
+                )
+            if command == "msg.room_set_topic":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action(
+                        "set_topic",
+                        room_id=room_id,
+                        topic=str(kwargs.get("topic", "")),
+                        name=kwargs.get("name"),
+                    ),
+                )
+            if command == "msg.room_sync":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_room_action("sync", room_id=room_id),
                 )
             if command == "msg.send":
                 text = str(args[0] if args else kwargs.get("text", ""))
@@ -186,6 +313,68 @@ class MessengerExecutor(CommandExecutor):
                         enable_dht_offline_inbox=kwargs.get("enable_dht_offline_inbox"),
                         offline_store_backend=kwargs.get("offline_store_backend"),
                         offline_ttl_seconds=kwargs.get("offline_ttl_seconds"),
+                    ),
+                )
+            if command == "msg.edit":
+                msg_id = str(args[0] if args else kwargs.get("msg_id", "")).strip()
+                new_text = str(args[1] if len(args) > 1 else kwargs.get("new_text", ""))
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "edit", msg_id=msg_id, new_text=new_text
+                    ),
+                )
+            if command == "msg.redact":
+                msg_id = str(args[0] if args else kwargs.get("msg_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "redact",
+                        msg_id=msg_id,
+                        reason=str(kwargs.get("reason", "")),
+                    ),
+                )
+            if command == "msg.react":
+                msg_id = str(args[0] if args else kwargs.get("msg_id", "")).strip()
+                emoji = str(
+                    args[1] if len(args) > 1 else kwargs.get("emoji", "")
+                ).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "react",
+                        msg_id=msg_id,
+                        emoji=emoji,
+                        remove=bool(kwargs.get("remove", False)),
+                    ),
+                )
+            if command == "msg.pin":
+                msg_id = str(args[0] if args else kwargs.get("msg_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "pin",
+                        msg_id=msg_id,
+                        pinned=bool(kwargs.get("pinned", True)),
+                    ),
+                )
+            if command == "msg.presence":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "presence",
+                        room_id=room_id,
+                        status=str(kwargs.get("status", "online")),
+                        nickname=str(kwargs.get("nickname", "")),
+                    ),
+                )
+            if command == "msg.room_presence":
+                room_id = str(args[0] if args else kwargs.get("room_id", "")).strip()
+                return CommandResult(
+                    success=True,
+                    data=await self.adapter.msg_message_action(
+                        "get_presence", room_id=room_id
                     ),
                 )
             return CommandResult(

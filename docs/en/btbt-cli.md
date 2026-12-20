@@ -24,6 +24,10 @@ Entry point: `main` in `ccbt/cli/main.py`; CLI group above. Defined in [pyprojec
 | [resume](#resume) | Resume download from checkpoint |
 | [resume-data](#resume-data) | resume-data save / resume-data verify (manage resume data) |
 | [tonic](#tonic-commands) | Tonic create/link/sync/status (XET) |
+| [xet / cas / hub](#xet-magic-commands) | XET protocol status, configurable magic (`btbt xet magic`), CAS & Hub servers |
+| [tor](#tor-commands) | Tor onion routing, stream isolation, `NEWNYM` rotation & v3 `.onion` services |
+| [msg / msg room](#messenger-commands) | 1:1 E2EE chat, multiuser Sender-Key chatrooms, `.onion` hubs & live XET shares |
+| [ipfs](#ipfs-commands) | IPFS content add/get/pin/unpin, peer swarm & provider lookup |
 | [alerts](#alerts) | List/add/remove alert rules |
 | [metrics](#metrics) | Show Prometheus metrics |
 | [files](#file-commands) | files list/select/deselect/priority |
@@ -268,7 +272,7 @@ See [Bitonic Guide](bitonic.md) for detailed usage.
 
 For XET workspace sharing, treat `.tonic` files and `tonic?:` links as workspace sources and always choose an explicit output directory when joining a workspace. See [Getting Started — Quick start: XET shared workspace](getting-started.md#xet-quick-start) for a short workflow.
 
-## XET Workspace Commands
+## XET Workspace Commands {#tonic-commands}
 
 XET surfaces are supported (claim registry gate G9 passed).
 Codec migration: `ccbt xet migrate-legacy <workspace>`. CAS/Hub:
@@ -391,7 +395,7 @@ uv run btbt metrics --format prometheus > metrics.txt
 
 See the [API Reference](API.md#monitoring) for more information.
 
-## File Selection Commands
+## File Selection Commands {#file-commands}
 
 File selection command group: [ccbt/cli/file_commands.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/cli/file_commands.py)
 
@@ -494,6 +498,16 @@ uv run btbt files priority abc123... 0 high
 # Set file 2 to maximum priority
 uv run btbt files priority abc123... 2 maximum
 ```
+
+## Daemon & Language Commands
+
+### daemon {#daemon-commands}
+
+Start, stop, restart, or inspect the background `ccbt` daemon (`uv run btbt daemon start|stop|status|restart`).
+
+### language {#language}
+
+Inspect or switch the active interface locale (`uv run btbt language list|set <locale>`).
 
 ## Configuration Commands
 
@@ -740,6 +754,127 @@ uv run btbt alerts --add --name cpu_high --metric system.cpu --condition "value 
 # Export metrics
 uv run btbt metrics --format json --include-system --include-performance
 ```
+
+## Tor Onion Routing Commands {#tor-commands}
+
+Manage Tor SOCKS5h routing, `TorAnonymityGuard` privacy modes, cryptographic per-swarm stream isolation, circuit rotation, and ControlPort v3 `.onion` hidden services.
+
+Implementation: [ccbt/cli/tor_commands.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/cli/tor_commands.py) — see the [Tor & Onion Anonymity Guide](tor-anonymity.md).
+
+![btbt tor CLI Status & Circuit Rotation](../assets/screenshots/cli/cli-tor-status.png)
+
+```bash
+# Show active Tor privacy posture, SOCKS5h/ControlPort state, and .onion services
+uv run btbt tor status
+
+# Enable strict zero-leak Tor mode or .onion-only swarm mode
+uv run btbt tor enable --mode tor_strict --socks-host 127.0.0.1 --socks-port 9050
+uv run btbt tor enable --mode tor_onion_only --onion-seeding
+
+# Rotate Tor circuits (ControlPort SIGNAL NEWNYM + IsolateSOCKSAuth epoch bump)
+uv run btbt tor newnym
+
+# Provision or remove a v3 .onion hidden service via ControlPort ADD_ONION / DEL_ONION
+uv run btbt tor onion-add --virtual-port 6881 --target-port 6881
+uv run btbt tor onion-del <56-char-service-id>
+
+# Return to normal clearnet operation
+uv run btbt tor disable
+```
+
+---
+
+## P2P Messenger & Multiuser Chatroom Commands {#messenger-commands}
+
+Manage Ed25519/X25519 identities, 1:1 forward-secret DMs, multiuser Sender-Key chatrooms, signed `ccbt-room://` invites, RBAC moderation, self-hosted `OnionRoomHub` services, CEK-encrypted attachments, and live XET workspace shares.
+
+Implementation: [ccbt/cli/msg_commands.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/cli/msg_commands.py) — see the [P2P Messenger & Chatrooms Guide](messenger.md).
+
+![btbt msg room CLI Inspector & Signed Invite URI](../assets/screenshots/cli/cli-messenger-rooms.png)
+
+### Identity, Contacts & Direct Messaging
+
+```bash
+uv run btbt msg status
+uv run btbt msg identity
+uv run btbt msg contact-add <64-hex-pubkey> --alias alice --trusted
+uv run btbt msg contact-list
+uv run btbt msg send <pubkey-or-room-id> "Encrypted hello!"
+uv run btbt msg send-file <pubkey-or-room-id> ./archive.tar.zst
+uv run btbt msg share-folder <pubkey-or-room-id> ./shared-xet-workspace
+uv run btbt msg inbox --room <room-id> --limit 40
+uv run btbt msg sync-relays
+```
+
+### Multiuser Rooms, Moderation & Rich Message Actions (`btbt msg room`)
+
+```bash
+# Create group or self-hosted Tor .onion hub rooms
+uv run btbt msg room create "Security Ops" --topic "v0.5 audit"
+uv run btbt msg room create "Onion Research" --type onion_hub --host-onion-hub
+
+# List rooms, inspect RBAC roster/epoch/presence, and generate/accept invites
+uv run btbt msg room list
+uv run btbt msg room info <room_id>
+uv run btbt msg room invite <room_id> --ttl 3600
+uv run btbt msg room join "ccbt-room://v1/..."
+uv run btbt msg room swarm-join <info_hash_hex> --name "Swarm Room"
+uv run btbt msg room leave <room_id>
+
+# Role management & post-compromise Sender Key + blind tag rotation
+uv run btbt msg room role <room_id> <member_pubkey> moderator
+uv run btbt msg room kick <room_id> <member_pubkey> --reason "policy"
+uv run btbt msg room ban <room_id> <member_pubkey> --reason "compromised key"
+uv run btbt msg room rotate-keys <room_id>
+uv run btbt msg room topic <room_id> "Updated topic"
+uv run btbt msg room sync <room_id>
+
+# Edits, cryptographic redactions, reactions, pins & signed presence
+uv run btbt msg edit <room_id> <msg_id> "Corrected checksum"
+uv run btbt msg redact <room_id> <msg_id> --reason "outdated"
+uv run btbt msg react <room_id> <msg_id> "🚀"
+uv run btbt msg pin <room_id> <msg_id>
+uv run btbt msg presence <room_id> --status typing
+```
+
+---
+
+## XET Protocol, Magic & CAS/Hub Commands {#xet-magic-commands}
+
+![btbt xet magic and Session Summary](../assets/screenshots/cli/cli-xet-magic-and-status.png)
+
+```bash
+# Enable/inspect XET deduplication and workspace cache
+uv run btbt xet enable
+uv run btbt xet status
+uv run btbt xet stats
+
+# Inspect or configure XET Magic isolation (hf_default | custom_header | custom_keyed)
+uv run btbt xet magic
+uv run btbt xet magic --mode custom_keyed --secret "private-org-key"
+uv run btbt xet magic --reset
+
+# Run OpenXet-compatible CAS / Hub servers or migrate legacy v1 stores
+uv run ccbt cas serve
+uv run ccbt hub serve
+uv run ccbt xet migrate-legacy /path/to/legacy-workspace
+```
+
+---
+
+## IPFS Content Commands {#ipfs-commands}
+
+```bash
+uv run btbt ipfs status
+uv run btbt ipfs add ./dataset.parquet --pin
+uv run btbt ipfs get <cid> --output ./restored-dataset.parquet
+uv run btbt ipfs pin <cid>
+uv run btbt ipfs unpin <cid>
+uv run btbt ipfs peers
+uv run btbt ipfs providers <cid>
+```
+
+---
 
 ## Getting Help
 

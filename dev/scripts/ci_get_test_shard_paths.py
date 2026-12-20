@@ -39,6 +39,7 @@ SHARDS: dict[str, list[str]] = {
         "tests/unit/extensions",
         "tests/unit/i18n",
         "tests/unit/interface",
+        "tests/unit/messenger",
         "tests/unit/ml",
         "tests/unit/models",
         "tests/unit/monitoring",

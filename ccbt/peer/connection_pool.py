@@ -627,6 +627,7 @@ class PeerConnectionPool:
             timeout = config.network.connection_timeout
         except Exception:
             # Fallback to default timeout if config is unavailable
+            config = None
             timeout = 30.0
             self.logger.debug(
                 "Could not load config, using default connection timeout: %s",
@@ -634,17 +635,31 @@ class PeerConnectionPool:
             )
 
         try:
-            # Establish TCP connection with timeout
+            from ccbt.proxy.tor_dialer import (
+                open_proxied_stream,
+                should_use_proxy_for_peer,
+            )
+
+            # Establish TCP connection (via SOCKS5h/Tor when configured, else direct)
             self.logger.debug(
                 "Connecting to %s:%s with timeout %s",
                 peer_info.ip,
                 peer_info.port,
                 timeout,
             )
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(peer_info.ip, peer_info.port),
-                timeout=timeout,
-            )
+            if config is not None and should_use_proxy_for_peer(config, peer_info.ip):
+                reader, writer = await open_proxied_stream(
+                    peer_info.ip,
+                    peer_info.port,
+                    config=config,
+                    purpose="peer",
+                    timeout=timeout,
+                )
+            else:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(peer_info.ip, peer_info.port),
+                    timeout=timeout,
+                )
 
             # Create pooled connection wrapper
             connection = PooledConnection(

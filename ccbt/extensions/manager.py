@@ -76,6 +76,12 @@ class ExtensionManager:
         """Attach the session XetTransport for chunk request/response handling."""
         self._xet_transport = transport
 
+    def set_messenger_service(self, messenger_service: Any) -> None:
+        """Attach the session P2PMessengerService for ut_ccbt_msg handling."""
+        msg_ext = self.extensions.get("messenger")
+        if msg_ext is not None:
+            msg_ext.messenger_service = messenger_service
+
     def _initialize_extensions(self) -> None:
         """Initialize all extensions."""
         # Extension Protocol
@@ -178,6 +184,30 @@ class ExtensionManager:
             capabilities={
                 "supports_chunk_requests": True,
                 "supports_p2p_cas": True,
+                "version": "2.0",
+            },
+            last_activity=0.0,
+        )
+
+        # Secure P2P Messenger & Multiuser Rooms Extension (ut_ccbt_msg)
+        from ccbt.extensions.messenger import EXTENSION_NAME as MSG_EXT_NAME
+        from ccbt.extensions.messenger import MessengerExtension
+
+        msg_ext = MessengerExtension()
+        msg_message_id = protocol_ext.register_extension(MSG_EXT_NAME, "2.0")
+
+        async def _msg_handler(peer_id: str, payload: bytes) -> Optional[bytes]:
+            return await msg_ext.handle_frame(peer_id, payload)
+
+        protocol_ext.register_message_handler(msg_message_id, _msg_handler)
+        self.extensions["messenger"] = msg_ext
+        self.extension_states["messenger"] = ExtensionState(
+            name="messenger",
+            status=ExtensionStatus.ENABLED,
+            capabilities={
+                "rooms_v2": True,
+                "dag_sync": True,
+                "presence": True,
                 "version": "2.0",
             },
             last_activity=0.0,
@@ -408,8 +438,10 @@ class ExtensionManager:
         try:
             added_peers = []
             added_v6: list = []
+            added_onion: list = []
             dropped_peers = []
             dropped_v6: list = []
+            dropped_onion: list = []
 
             if data and data[:1] == b"d":
                 try:
@@ -419,6 +451,10 @@ class ExtensionManager:
                         dropped_peers,
                         dropped_v6,
                     ) = pex_ext.decode_bep11_payload(data)
+                    if hasattr(pex_ext, "decode_bep11_onion_peers"):
+                        added_onion, dropped_onion = pex_ext.decode_bep11_onion_peers(
+                            data
+                        )
                 except Exception:
                     if message_type in (0, 1):
                         peers = pex_ext.decode_peers_list(data, is_ipv6=False)
@@ -457,10 +493,14 @@ class ExtensionManager:
                 else:
                     dropped_peers = peers
 
-            if added_peers or added_v6:
-                await pex_ext.handle_added_peers(peer_id, added_peers + added_v6)
-            if dropped_peers or dropped_v6:
-                await pex_ext.handle_dropped_peers(peer_id, dropped_peers + dropped_v6)
+            if added_peers or added_v6 or added_onion:
+                await pex_ext.handle_added_peers(
+                    peer_id, added_peers + added_v6 + added_onion
+                )
+            if dropped_peers or dropped_v6 or dropped_onion:
+                await pex_ext.handle_dropped_peers(
+                    peer_id, dropped_peers + dropped_v6 + dropped_onion
+                )
 
             self.extension_states["pex"].last_activity = time.time()
 

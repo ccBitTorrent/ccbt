@@ -40,15 +40,20 @@ class MessengerTabContent(Container):  # type: ignore[misc]
     MessengerTabContent {
         height: 1fr;
         layout: vertical;
-        overflow-y: auto;
+        overflow-y: hidden;
     }
     #msg-tab-subtabs {
-        height: auto;
-        min-height: 3;
+        height: 3;
+        max-height: 3;
     }
-    #msg-view-chats, #msg-view-contacts, #msg-view-settings {
+    #msg-view-chats, #msg-view-rooms, #msg-view-contacts, #msg-view-settings {
         height: 1fr;
         layout: vertical;
+        overflow-y: auto;
+    }
+    #msg-room-roster-card {
+        height: 1fr;
+        min-height: 8;
     }
     .msg-hidden {
         display: none;
@@ -96,9 +101,10 @@ class MessengerTabContent(Container):  # type: ignore[misc]
         self._contacts_cols_ready = False
 
     def compose(self) -> Any:  # pragma: no cover
-        """Compose sub-tabs for Chats, Contacts, and Settings & Secure Relay."""
+        """Compose sub-tabs for Chats, Rooms, Contacts, and Settings & Secure Relay."""
         yield Tabs(
             Tab(_("Chats & Live Files"), id="msg-subtab-chats"),
+            Tab(_("Rooms & Roster"), id="msg-subtab-rooms"),
             Tab(_("Contacts & Identity"), id="msg-subtab-contacts"),
             Tab(_("Settings & Secure Relay"), id="msg-subtab-settings"),
             id="msg-tab-subtabs",
@@ -118,7 +124,7 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                 )
                 yield Input(
                     placeholder=_(
-                        "Type E2EE message, or file/folder path for Attach / Share Workspace..."
+                        "Type E2EE message (/topic, /react, /edit, /redact, /kick) or path..."
                     ),
                     id="msg-text-input",
                 )
@@ -140,6 +146,50 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                 )
                 yield Button(
                     _("Full Screen"), id="msg-fullscreen-btn", variant="default"
+                )
+
+        # Sub-view 1b: Multiuser Chatrooms, Signed Invites, Swarm & Onion Rooms
+        with Vertical(id="msg-view-rooms", classes="msg-hidden"):
+            yield Static(id="msg-room-roster-card")
+            with Horizontal(id="msg-room-create-row", classes="msg-compose-row"):
+                yield Input(
+                    placeholder=_("New Room Name (or Swarm ID for Swarm Join)"),
+                    id="msg-new-room-name",
+                )
+                yield Input(
+                    placeholder=_("Room Topic or ccbt-room:// Signed Invite URI"),
+                    id="msg-room-join-input",
+                )
+            with Horizontal(id="msg-room-actions-row", classes="msg-actions-row"):
+                yield Button(
+                    _("Create Group Room"),
+                    id="msg-room-create-btn",
+                    variant="primary",
+                )
+                yield Button(
+                    _("Create .onion Room"),
+                    id="msg-room-onion-btn",
+                    variant="success",
+                )
+                yield Button(
+                    _("Join Invite / Swarm"),
+                    id="msg-room-join-btn",
+                    variant="default",
+                )
+                yield Button(
+                    _("Generate Invite"),
+                    id="msg-room-invite-btn",
+                    variant="default",
+                )
+                yield Button(
+                    _("Rotate Epoch Keys"),
+                    id="msg-room-rotate-btn",
+                    variant="warning",
+                )
+                yield Button(
+                    _("Leave Room"),
+                    id="msg-room-leave-btn",
+                    variant="error",
                 )
 
         # Sub-view 2: Contacts & Ed25519 Identity
@@ -213,6 +263,7 @@ class MessengerTabContent(Container):  # type: ignore[misc]
             return
         mapping = {
             "msg-subtab-chats": "msg-view-chats",
+            "msg-subtab-rooms": "msg-view-rooms",
             "msg-subtab-contacts": "msg-view-contacts",
             "msg-subtab-settings": "msg-view-settings",
         }
@@ -255,8 +306,60 @@ class MessengerTabContent(Container):  # type: ignore[misc]
             self._render_rooms(rooms)
             self._render_transcript(messages)
             self._render_contacts(contacts)
+            await self._render_selected_room_roster()
         except Exception as exc:
             logger.debug("Messenger tab refresh error: %s", exc)
+
+    async def _render_selected_room_roster(self) -> None:
+        """Render active room RBAC member roster, epoch, and ephemeral presence."""
+        try:
+            card = self.query_one("#msg-room-roster-card", Static)
+        except Exception:
+            return
+        if not self._selected_room_id:
+            card.update(
+                Panel(
+                    _("Select or create a multiuser room to view roster, roles & presence."),
+                    title=_("Multiuser Room Roster"),
+                    border_style="dim",
+                )
+            )
+            return
+        ok, _err, info = await self._exec("msg.room_info", room_id=self._selected_room_id)
+        if not ok or not isinstance(info, dict):
+            return
+        members = info.get("members") or []
+        presence = {
+            str(p.get("sender_pk", "")): p for p in (info.get("presence") or [])
+        }
+        roster_lines = [
+            f"[bold cyan]{info.get('name', self._selected_room_id)}[/bold cyan] "
+            f"[dim](type={info.get('room_type')} | epoch={info.get('epoch', 0)} | "
+            f"DAG heads={len(info.get('dag_heads') or [])})[/dim]",
+        ]
+        if info.get("topic"):
+            roster_lines.append(f"[italic]Topic:[/italic] {info.get('topic')}")
+        if info.get("onion_hub_url"):
+            roster_lines.append(
+                f"[bold magenta]Tor Onion Hub:[/bold magenta] {info.get('onion_hub_url')}"
+            )
+        for m in members[:16]:
+            pk = str(m.get("public_key", ""))
+            pres = presence.get(pk)
+            p_badge = (
+                f" [green]({pres.get('status')})[/green]" if pres else ""
+            )
+            nick = str(m.get("nickname") or pk[:12])
+            roster_lines.append(
+                f"  - [bold]{nick}[/bold] [{m.get('role', 'member')}]{p_badge} [dim]{pk[:16]}...[/dim]"
+            )
+        card.update(
+            Panel(
+                "\n".join(roster_lines),
+                title=_("Multiuser Room Roster & Sender-Key Epoch"),
+                border_style="cyan",
+            )
+        )
 
     def _render_summary_and_identity(self, status: dict[str, Any]) -> None:
         ident = status.get("identity", {})
@@ -359,11 +462,38 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                 payload = m.get("payload", {})
                 ptype = payload.get("type", "chat.text")
                 text = str(payload.get("text", ""))
-                if ptype == "xet.live_update":
+                pin_tag = "[bold yellow][PIN][/bold yellow] " if m.get("pinned") else ""
+                edit_tag = " [dim](edited)[/dim]" if m.get("edited_at") else ""
+                reply_tag = (
+                    f" [dim](reply->{str(m.get('reply_to'))[:8]})[/dim]"
+                    if m.get("reply_to")
+                    else ""
+                )
+                rx_raw = m.get("reactions") or []
+                rx_counts: dict[str, int] = {}
+                if isinstance(rx_raw, dict):
+                    for em, pks in rx_raw.items():
+                        if pks:
+                            rx_counts[str(em)] = len(pks)
+                elif isinstance(rx_raw, list):
+                    for item in rx_raw:
+                        if isinstance(item, dict) and item.get("emoji"):
+                            em = str(item["emoji"])
+                            rx_counts[em] = rx_counts.get(em, 0) + 1
+                rx_tag = (
+                    " " + " ".join(f"[{em}x{cnt}]" for em, cnt in rx_counts.items())
+                    if rx_counts
+                    else ""
+                )
+                if m.get("redacted"):
                     lines.append(
-                        f"[bold magenta]{arrow} {sender} [LIVE FILE]:[/bold magenta] {text} "
+                        f"[dim]{arrow} {sender}: [REDACTED][/dim]"
+                    )
+                elif ptype == "xet.live_update":
+                    lines.append(
+                        f"{pin_tag}[bold magenta]{arrow} {sender} [LIVE FILE]:[/bold magenta] {text} "
                         f"[dim](hash={str(payload.get('new_file_hash', ''))[:12]} "
-                        f"magic={payload.get('magic_profile_id', 'hf')})[/dim]"
+                        f"magic={payload.get('magic_profile_id', 'hf')})[/dim]{rx_tag}"
                     )
                     diff = str(payload.get("diff_preview", "")).strip()
                     if diff:
@@ -374,16 +504,22 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                 elif ptype == "chat.attachment":
                     att = payload.get("attachment", {})
                     lines.append(
-                        f"[bold yellow]{arrow} {sender} [ATTACHMENT id={m.get('msg_id', '')[:8]}]:[/bold yellow] "
-                        f"{att.get('name')} ({att.get('size', 0)} B via {att.get('transport')}, CEK-encrypted)"
+                        f"{pin_tag}[bold yellow]{arrow} {sender} [ATTACHMENT id={m.get('msg_id', '')[:8]}]:[/bold yellow] "
+                        f"{att.get('name')} ({att.get('size', 0)} B via {att.get('transport')}, CEK-encrypted){rx_tag}"
                     )
                 elif ptype == "xet.workspace_invite":
                     lines.append(
-                        f"[bold cyan]{arrow} {sender} [WORKSPACE INVITE id={m.get('msg_id', '')[:8]}]:[/bold cyan] {text}"
+                        f"{pin_tag}[bold cyan]{arrow} {sender} [WORKSPACE INVITE id={m.get('msg_id', '')[:8]}]:[/bold cyan] {text}{rx_tag}"
+                    )
+                elif str(ptype).startswith("room."):
+                    lines.append(
+                        f"[dim cyan]* [{ptype}] {sender}: {payload.get('topic') or payload.get('new_role') or payload.get('epoch', '')}[/dim cyan]"
                     )
                 else:
                     lines.append(
-                        f"[bold]{arrow} {sender}[/bold] [dim]({m.get('transport')})[/dim]: {text}"
+                        f"{pin_tag}[bold]{arrow} {sender}[/bold]{reply_tag} "
+                        f"[dim]({m.get('transport')} id={str(m.get('msg_id', ''))[:8]})[/dim]: "
+                        f"{text}{edit_tag}{rx_tag}"
                     )
             box.update(
                 Panel(
@@ -442,6 +578,10 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                 self._set_feedback(_("Enter a message to send."), error=True)
                 return
             rcpt, rid = self._resolve_target()
+            if text.startswith("/") and await self._handle_slash_command(text, rid):
+                self.query_one("#msg-text-input", Input).value = ""
+                await self._refresh_all()
+                return
             ok, err, data = await self._exec(
                 "msg.send", text=text, recipient=rcpt, room_id=rid
             )
@@ -556,3 +696,151 @@ class MessengerTabContent(Container):  # type: ignore[misc]
                     await self._refresh_all()
                 else:
                     self._set_feedback(err, error=True)
+
+        elif bid in ("msg-room-create-btn", "msg-room-onion-btn"):
+            rname = self.query_one("#msg-new-room-name", Input).value.strip()
+            topic = self.query_one("#msg-room-join-input", Input).value.strip()
+            if not rname:
+                self._set_feedback(_("Enter a room name first."), error=True)
+                return
+            is_onion = bid == "msg-room-onion-btn"
+            ok, err, data = await self._exec(
+                "msg.room_create",
+                name=rname,
+                room_type="onion" if is_onion else "group",
+                topic=topic if not topic.startswith("ccbt-room://") else "",
+                host_onion_hub=is_onion,
+            )
+            if ok and isinstance(data, dict):
+                self._selected_room_id = str(data.get("room_id", ""))
+                self.query_one("#msg-new-room-name", Input).value = ""
+                self._set_feedback(
+                    _("Created room {n}! Invite: {u}").format(
+                        n=data.get("name"), u=data.get("invite_uri")
+                    )
+                )
+                await self._refresh_all()
+            else:
+                self._set_feedback(err, error=True)
+
+        elif bid == "msg-room-join-btn":
+            join_raw = self.query_one("#msg-room-join-input", Input).value.strip()
+            swarm_raw = self.query_one("#msg-new-room-name", Input).value.strip()
+            if join_raw.startswith("ccbt-room://"):
+                ok, err, data = await self._exec("msg.room_join", invite_uri=join_raw)
+            elif swarm_raw:
+                ok, err, data = await self._exec(
+                    "msg.room_join_swarm", swarm_id=swarm_raw, name=join_raw
+                )
+            else:
+                self._set_feedback(
+                    _("Paste a ccbt-room:// invite URI or enter a Swarm ID."),
+                    error=True,
+                )
+                return
+            if ok and isinstance(data, dict):
+                self._selected_room_id = str(data.get("room_id", ""))
+                self.query_one("#msg-room-join-input", Input).value = ""
+                self._set_feedback(
+                    _("Joined room {r} (epoch={e}).").format(
+                        r=self._selected_room_id, e=data.get("epoch", 0)
+                    )
+                )
+                await self._refresh_all()
+            else:
+                self._set_feedback(err, error=True)
+
+        elif bid == "msg-room-invite-btn":
+            if not self._selected_room_id:
+                self._set_feedback(_("Select a room first."), error=True)
+                return
+            ok, err, data = await self._exec(
+                "msg.room_invite", room_id=self._selected_room_id
+            )
+            if ok and isinstance(data, dict):
+                uri = str(data.get("invite_uri", ""))
+                self.query_one("#msg-room-join-input", Input).value = uri
+                self._set_feedback(_("Invite URI: {u}").format(u=uri))
+            else:
+                self._set_feedback(err, error=True)
+
+        elif bid == "msg-room-rotate-btn":
+            if not self._selected_room_id:
+                self._set_feedback(_("Select a room first."), error=True)
+                return
+            ok, err, data = await self._exec(
+                "msg.room_rotate_keys", room_id=self._selected_room_id
+            )
+            if ok and isinstance(data, dict):
+                self._set_feedback(
+                    _("Rotated Sender Keys to epoch {e}.").format(
+                        e=data.get("epoch", 0)
+                    )
+                )
+                await self._refresh_all()
+            else:
+                self._set_feedback(err, error=True)
+
+        elif bid == "msg-room-leave-btn":
+            if not self._selected_room_id:
+                return
+            rid = self._selected_room_id
+            ok, err, _d = await self._exec("msg.room_leave", room_id=rid)
+            if ok:
+                self._selected_room_id = None
+                self._set_feedback(_("Left room {r}.").format(r=rid))
+                await self._refresh_all()
+            else:
+                self._set_feedback(err, error=True)
+
+    async def _handle_slash_command(
+        self, text: str, room_id: Optional[str]
+    ) -> bool:
+        """Handle quick /topic, /react, /edit, /redact, /kick, /typing commands."""
+        parts = text.strip().split(" ", 2)
+        cmd = parts[0].lower()
+        if cmd == "/topic" and room_id and len(parts) >= 2:
+            topic_str = text[len("/topic") :].strip()
+            ok, err, _d = await self._exec(
+                "msg.room_set_topic", room_id=room_id, topic=topic_str
+            )
+            self._set_feedback(
+                _("Updated room topic.") if ok else err, error=not ok
+            )
+            return True
+        if cmd == "/react" and len(parts) >= 3:
+            ok, err, _d = await self._exec(
+                "msg.react", msg_id=parts[1], emoji=parts[2].strip()
+            )
+            self._set_feedback(_("Reaction sent.") if ok else err, error=not ok)
+            return True
+        if cmd == "/edit" and len(parts) >= 3:
+            ok, err, _d = await self._exec(
+                "msg.edit", msg_id=parts[1], new_text=parts[2]
+            )
+            self._set_feedback(_("Edited message.") if ok else err, error=not ok)
+            return True
+        if cmd == "/redact" and len(parts) >= 2:
+            ok, err, _d = await self._exec("msg.redact", msg_id=parts[1])
+            self._set_feedback(_("Redacted message.") if ok else err, error=not ok)
+            return True
+        if cmd == "/kick" and room_id and len(parts) >= 2:
+            ok, err, _d = await self._exec(
+                "msg.room_kick",
+                room_id=room_id,
+                target_pk=parts[1],
+                reason=parts[2] if len(parts) >= 3 else "",
+            )
+            self._set_feedback(
+                _("Kicked member & rotated epoch.") if ok else err, error=not ok
+            )
+            return True
+        if cmd == "/typing" and room_id:
+            ok, err, _d = await self._exec(
+                "msg.presence", room_id=room_id, status="typing"
+            )
+            self._set_feedback(
+                _("Sent typing indicator.") if ok else err, error=not ok
+            )
+            return True
+        return False

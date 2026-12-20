@@ -227,19 +227,25 @@ nav:
   - User Guide:
       - Bitonic: en/bitonic.md
       - btbt CLI: en/btbt-cli.md
+      - Tor & Onion Anonymity: en/tor-anonymity.md
+      - P2P Messenger & Chatrooms: en/messenger.md
       - Configuration: en/configuration.md
       - Network troubleshooting: en/network-troubleshooting.md
       - Performance Tuning: en/performance.md
       - Examples: en/examples.md
-  - BEP XET: en/bep_xet.md
+  - BEP XET:
+      - Overview & Magic: en/bep_xet.md
+      - Native Specification: en/xet-native-spec.md
+      - Support Matrix: en/xet-support-matrix.md
+  - BEP 52 (Protocol v2): en/bep52.md
   - Dev:
       - API Reference: en/API.md
       - Architecture: en/architecture.md
+      - Extension vs Protocol Separation: en/architecture/extension-vs-protocol-separation.md
       - Authenticated Swarms ADR: en/architecture/authenticated-swarms-adr.md
       - Contributing: en/contributing.md
-      - "Metadata exchange (diagnostics)": en/diagnostics/metadata-exchange-runbook.md
-      - "100% i18n plan": en/implementation-plans/i18n-100-percent-translation-plan.md
-      - "i18n full language plan": en/implementation-plans/i18n-full-language-and-translation-plan.md
+      - CI/CD Pipeline: en/CI_CD.md
+      - Translation Guide: en/i18n/translation-guide.md
       - Reports:
           - Coverage: en/reports/coverage.md
           - Bandit: en/reports/bandit/index.md

@@ -7958,6 +7958,131 @@ class AsyncSessionManager:
                 svc.set_ipfs_protocol(ipfs_proto)
         return svc
 
+    def get_tor_controller(self, *, create_if_missing: bool = True) -> Any:
+        """Return or lazily initialize the session's ``TorController``."""
+        from ccbt.proxy.tor_controller import TorController
+
+        ctrl = getattr(self, "_tor_controller", None)
+        if ctrl is None and create_if_missing:
+            tor_cfg = getattr(self.config, "tor", None)
+            ctrl = TorController(
+                host=str(getattr(tor_cfg, "control_host", "127.0.0.1"))
+                if tor_cfg
+                else "127.0.0.1",
+                port=int(getattr(tor_cfg, "control_port", 9051)) if tor_cfg else 9051,
+                password=getattr(tor_cfg, "control_password", None)
+                if tor_cfg
+                else None,
+                cookie_file=getattr(tor_cfg, "control_cookie_file", None)
+                if tor_cfg
+                else None,
+            )
+            self._tor_controller = ctrl
+        return ctrl
+
+    def get_primary_onion_host(self) -> Optional[str]:
+        """Return active BitTorrent v3 ``.onion`` hostname if provisioned."""
+        ctrl = getattr(self, "_tor_controller", None)
+        if ctrl is None:
+            return None
+        for svc in ctrl.active_services:
+            if svc.purpose == "bittorrent":
+                return svc.onion_host
+        if ctrl.active_services:
+            return ctrl.active_services[0].onion_host
+        return None
+
+    async def get_tor_status(self) -> dict[str, Any]:
+        """Return combined Tor anonymity posture and ControlPort status."""
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        ctrl = getattr(self, "_tor_controller", None)
+        active_services = [s.to_dict() for s in ctrl.active_services] if ctrl else []
+        posture = TorAnonymityGuard.get_posture_report(
+            self.config, active_onion_services=active_services
+        )
+        tor_cfg = getattr(self.config, "tor", None)
+        if tor_cfg and getattr(tor_cfg, "control_enabled", False):
+            ctrl = self.get_tor_controller(create_if_missing=True)
+            posture["control"] = await ctrl.get_status()
+            posture["onion_services"] = posture["control"].get(
+                "onion_services", active_services
+            )
+        else:
+            posture["control"] = {"connected": False, "enabled": False}
+        posture["primary_onion_host"] = self.get_primary_onion_host()
+        return posture
+
+    async def configure_tor(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        privacy_mode: Optional[str] = None,
+        socks_host: Optional[str] = None,
+        socks_port: Optional[int] = None,
+        control_enabled: Optional[bool] = None,
+        control_host: Optional[str] = None,
+        control_port: Optional[int] = None,
+        control_password: Optional[str] = None,
+        enable_onion_seeding: Optional[bool] = None,
+        stream_isolation: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Update runtime Tor configuration and refresh ControlPort / Onion Services."""
+        tor_cfg = self.config.tor
+        if enabled is not None:
+            tor_cfg.enabled = bool(enabled)
+            if not tor_cfg.enabled:
+                tor_cfg.privacy_mode = "disabled"
+            elif tor_cfg.privacy_mode == "disabled":
+                tor_cfg.privacy_mode = "tor_strict"
+        if privacy_mode is not None:
+            tor_cfg.privacy_mode = tor_cfg.validate_privacy_mode(privacy_mode)
+            tor_cfg.enabled = tor_cfg.privacy_mode != "disabled"
+        if socks_host is not None:
+            tor_cfg.socks_host = str(socks_host).strip()
+        if socks_port is not None:
+            tor_cfg.socks_port = int(socks_port)
+        if control_enabled is not None:
+            tor_cfg.control_enabled = bool(control_enabled)
+        if control_host is not None:
+            tor_cfg.control_host = str(control_host).strip()
+        if control_port is not None:
+            tor_cfg.control_port = int(control_port)
+        if control_password is not None:
+            tor_cfg.control_password = (
+                control_password if control_password.strip() else None
+            )
+        if enable_onion_seeding is not None:
+            tor_cfg.enable_onion_seeding = bool(enable_onion_seeding)
+        if stream_isolation is not None:
+            tor_cfg.stream_isolation = tor_cfg.validate_stream_isolation(
+                stream_isolation
+            )
+
+        existing_ctrl = getattr(self, "_tor_controller", None)
+        if (
+            not tor_cfg.enabled or not tor_cfg.control_enabled
+        ) and existing_ctrl is not None:
+            await existing_ctrl.close()
+            self._tor_controller = None
+        return await self.get_tor_status()
+
+    async def rotate_tor_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate SOCKS5 isolation credentials and trigger ``SIGNAL NEWNYM`` on ControlPort."""
+        from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+
+        gen = get_tor_isolation_manager().rotate_all()
+        tor_cfg = getattr(self.config, "tor", None)
+        if tor_cfg and getattr(tor_cfg, "control_enabled", False):
+            ctrl = self.get_tor_controller(create_if_missing=True)
+            res = await ctrl.rotate_circuits(force=force)
+            return {**res, "isolation_generation": gen}
+        return {
+            "rotated": True,
+            "isolation_generation": gen,
+            "newnym": "control_disabled",
+        }
+
     async def disable_ipfs_protocol(self) -> dict[str, Any]:
         """Stop IPFS protocol runtime while preserving persisted pin/block store."""
         ipfs_protocol = self.get_ipfs_protocol_instance(create_if_missing=False)
@@ -8037,11 +8162,20 @@ class AsyncSessionManager:
                     exc_info=True,
                 )
 
-        self.nat_manager = self._make_nat_manager()
-        self._task_supervisor.create_task(
-            start_nat_manager(),
-            name="manager_nat_startup",
-        )
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        if TorAnonymityGuard.allows_nat_mapping(self.config):
+            self.nat_manager = self._make_nat_manager()
+            self._task_supervisor.create_task(
+                start_nat_manager(),
+                name="manager_nat_startup",
+            )
+        else:
+            self.nat_manager = None
+            self.logger.info(
+                "Skipping NAT UPnP/NAT-PMP startup under Tor privacy mode (%s)",
+                TorAnonymityGuard.get_privacy_mode(self.config),
+            )
 
         # OPTIMIZATION: Start network components in parallel (TCP server, UDP tracker, DHT)
         # These components don't need port mapping to complete - they only need external port
@@ -8051,11 +8185,51 @@ class AsyncSessionManager:
         # TCP server for incoming peer connections
         async def start_tcp_server() -> None:
             try:
+                tor_bind = TorAnonymityGuard.resolve_tcp_bind_interface(
+                    self.config,
+                    getattr(self.config.network, "listen_interface", None),
+                )
+                if tor_bind is None:
+                    self.logger.info(
+                        "Skipping inbound TCP server startup under outbound-only Tor posture"
+                    )
+                    return
+                if (
+                    TorAnonymityGuard.is_strict_anonymous(self.config)
+                    and tor_bind == "127.0.0.1"
+                ):
+                    self.config.network.listen_interface = "127.0.0.1"
                 if self.config.network.enable_tcp:
                     self.tcp_server = self._make_tcp_server()
                     if self.tcp_server:
                         await self.tcp_server.start()
                         self.logger.info("TCP server started successfully")
+                        # Provision v3 .onion service if Tor ControlPort seeding is enabled
+                        tor_cfg = getattr(self.config, "tor", None)
+                        if (
+                            tor_cfg is not None
+                            and getattr(tor_cfg, "enabled", False) is True
+                            and getattr(tor_cfg, "control_enabled", False) is True
+                            and getattr(tor_cfg, "enable_onion_seeding", False) is True
+                        ):
+                            try:
+                                local_port = int(
+                                    getattr(self.tcp_server, "port", None)
+                                    or self.config.network.listen_port_tcp
+                                    or self.config.network.listen_port
+                                )
+                                ctrl = self.get_tor_controller(create_if_missing=True)
+                                await ctrl.add_onion_service(
+                                    local_port,
+                                    virtual_port=self.config.tor.onion_virtual_port,
+                                    private_key_blob=self.config.tor.onion_private_key_blob,
+                                    purpose="bittorrent",
+                                )
+                            except Exception as onion_err:
+                                self.logger.warning(
+                                    "Failed to provision Tor v3 Onion Service on startup: %s",
+                                    onion_err,
+                                )
                         # Emit COMPONENT_STARTED event
                         try:
                             from ccbt.utils.events import Event, emit_event
@@ -8091,6 +8265,13 @@ class AsyncSessionManager:
 
         # UDP tracker client initialization
         async def start_udp_tracker_client() -> None:
+            if not TorAnonymityGuard.allows_udp_trackers(self.config):
+                self.udp_tracker_client = None
+                self.logger.info(
+                    "Skipping UDP tracker client startup under Tor privacy mode (%s)",
+                    TorAnonymityGuard.get_privacy_mode(self.config),
+                )
+                return
             try:
                 from ccbt.session.factories import ComponentFactory
 
@@ -8112,6 +8293,13 @@ class AsyncSessionManager:
 
         # DHT client initialization
         async def start_dht_client() -> None:
+            if not TorAnonymityGuard.allows_dht(self.config):
+                self.dht_client = None
+                self.logger.info(
+                    "Skipping UDP DHT client startup under Tor privacy mode (%s)",
+                    TorAnonymityGuard.get_privacy_mode(self.config),
+                )
+                return
             if self.config.discovery.enable_dht:
                 try:
                     from ccbt.discovery.dht import AsyncDHTClient
@@ -8448,6 +8636,12 @@ class AsyncSessionManager:
         """Stop the async session manager and all components."""
         self._manager_shutting_down = True
         try:
+            tor_ctrl = getattr(self, "_tor_controller", None)
+            if tor_ctrl is not None:
+                with contextlib.suppress(Exception):
+                    await tor_ctrl.close()
+                self._tor_controller = None
+
             # Stop background tasks first (in correct order)
             if self._cleanup_task:
                 try:

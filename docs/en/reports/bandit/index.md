@@ -8,9 +8,9 @@ The Bandit security report analyzes the codebase for common security issues and 
 
 ## Report Files
 
-- **Full Report**: [bandit-report.json](bandit-report.json) - Complete JSON report with all findings
-- **All Issues Report**: [bandit-report-all.json](bandit-report-all.json) - Report including all severity levels
-- **UPnP Check Report**: [bandit-upnp-check.json](bandit-upnp-check.json) - Specific UPnP security analysis
+- **Full Report**: `bandit-report.json` (generated in CI under `docs/reports/bandit/bandit-report.json`) - Complete JSON report with all findings
+- **All Issues Report**: `bandit-report-all.json` (generated in CI) - Report including all severity levels
+- **UPnP Check Report**: `bandit-upnp-check.json` (generated in CI) - Specific UPnP security analysis
 
 ## Understanding the Report
 

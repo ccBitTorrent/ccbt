@@ -2043,6 +2043,12 @@ class IPCClient:
         name: str,
         members: Optional[list[str]] = None,
         workspace_id: Optional[str] = None,
+        room_type: str = "group",
+        topic: str = "",
+        relay_urls: Optional[list[str]] = None,
+        onion_hub_url: Optional[str] = None,
+        host_onion_hub: bool = False,
+        info_hash_hex: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create room via daemon."""
         return await self._subpath_request(
@@ -2052,7 +2058,29 @@ class IPCClient:
                 "name": name,
                 "members": members,
                 "workspace_id": workspace_id,
+                "room_type": room_type,
+                "topic": topic,
+                "relay_urls": relay_urls,
+                "onion_hub_url": onion_hub_url,
+                "host_onion_hub": host_onion_hub,
+                "info_hash_hex": info_hash_hex,
             },
+        )
+
+    async def msg_room_action(self, *, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch multiuser room lifecycle action via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/rooms/action",
+            json_body={"action": action, **params},
+        )
+
+    async def msg_message_action(self, *, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch rich message / presence action via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/messages/action",
+            json_body={"action": action, **params},
         )
 
     async def msg_send(
@@ -2209,6 +2237,46 @@ class IPCClient:
                 "offline_ttl_seconds": offline_ttl_seconds,
             },
         )
+
+    # Tor Hidden Services & Onion Routing Methods
+
+    async def tor_get_status(self) -> dict[str, Any]:
+        """Get Tor status via daemon."""
+        return await self._subpath_request("GET", "tor/status")
+
+    async def tor_configure(self, **kwargs: Any) -> dict[str, Any]:
+        """Configure Tor settings via daemon."""
+        return await self._subpath_request("POST", "tor/config", json_body=dict(kwargs))
+
+    async def tor_rotate_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate Tor circuits via daemon."""
+        return await self._subpath_request(
+            "POST", "tor/newnym", json_body={"force": force}
+        )
+
+    async def tor_add_onion_service(
+        self,
+        *,
+        local_port: int,
+        virtual_port: int = 6881,
+        purpose: str = "bittorrent",
+        private_key_blob: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Provision a Tor v3 Hidden Service via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "tor/onion",
+            json_body={
+                "local_port": local_port,
+                "virtual_port": virtual_port,
+                "purpose": purpose,
+                "private_key_blob": private_key_blob,
+            },
+        )
+
+    async def tor_remove_onion_service(self, *, service_id: str) -> dict[str, Any]:
+        """Remove a Tor v3 Hidden Service via daemon."""
+        return await self._subpath_request("DELETE", f"tor/onion/{service_id}")
 
     # Security Methods
 

@@ -9099,14 +9099,39 @@ class AsyncPeerConnectionManager:
             allowed_ciphers=allowed_ciphers,
         )
 
+    def _swarm_isolation_key(self) -> Optional[str]:
+        """Return hex info_hash for Tor per-swarm stream isolation."""
+        td = getattr(self, "torrent_data", None)
+        if isinstance(td, dict):
+            ih = td.get("info_hash")
+            if isinstance(ih, (bytes, bytearray)):
+                return bytes(ih).hex()
+            if isinstance(ih, str) and ih:
+                return ih
+        return None
+
     async def _open_tcp_with_semaphore(
         self,
         host: str,
         port: int,
         timeout: float,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """Open a TCP stream while holding the global connection semaphore briefly."""
+        """Open a TCP stream (direct or SOCKS5h/Tor proxied) while holding connection semaphore."""
+        from ccbt.proxy.tor_dialer import (
+            open_proxied_stream,
+            should_use_proxy_for_peer,
+        )
+
         async with self._global_connection_semaphore:
+            if should_use_proxy_for_peer(self.config, host):
+                return await open_proxied_stream(
+                    host,
+                    port,
+                    config=self.config,
+                    purpose="peer",
+                    isolation_key=self._swarm_isolation_key(),
+                    timeout=timeout,
+                )
             return await asyncio.wait_for(
                 asyncio.open_connection(host, port),
                 timeout=timeout,
@@ -9121,6 +9146,9 @@ class AsyncPeerConnectionManager:
         ``race_first_success``. Returns ``("utp", None)`` or
         ``("tcp", (reader, writer))``. Raises the first failure if both fail.
         """
+        from ccbt.proxy.tor_dialer import should_use_proxy_for_peer
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
         spec_timeout = float(
             getattr(self.config.network, "speculative_connect_timeout", 5.0) or 5.0
         )
@@ -9129,6 +9157,20 @@ class AsyncPeerConnectionManager:
             return await self._open_tcp_with_semaphore(
                 peer_info.ip, peer_info.port, spec_timeout
             )
+
+        # Never initiate raw UDP uTP sockets when Tor guard forbids uTP or peer is proxied/.onion
+        if not TorAnonymityGuard.allows_utp(self.config) or should_use_proxy_for_peer(
+            self.config, peer_info.ip
+        ):
+            for closer_name in ("disconnect", "close"):
+                closer = getattr(utp_connection, closer_name, None)
+                if callable(closer):
+                    with contextlib.suppress(Exception):
+                        result = closer()
+                        if asyncio.iscoroutine(result):
+                            await result
+                    break
+            return "tcp", await _tcp_dial()
 
         async def _cleanup_loser(loser_kind: str, loser_payload: Any) -> None:
             if (
