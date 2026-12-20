@@ -13,9 +13,4 @@ build:
   commands:
     - pip install -r dev/requirements-rtd.txt
     - pip install -e .
-    - mkdir -p site/reports/htmlcov && (test -f site/reports/htmlcov/index.html || printf '<html><body><h1>Coverage Report</h1><p>Coverage report is generated in CI.</p></body></html>' > site/reports/htmlcov/index.html)
     - MKDOCS_STRICT=true python dev/build_docs_patched_clean.py
-    # Read the Docs build.commands requires HTML output under $READTHEDOCS_OUTPUT/html/
-    - mkdir -p "$READTHEDOCS_OUTPUT/html"
-    - cp -a site/. "$READTHEDOCS_OUTPUT/html/"
-    - test -f "$READTHEDOCS_OUTPUT/html/index.html"

@@ -271,12 +271,10 @@ jobs:
           fi
 
           echo "Triggering Read the Docs build for project='${SLUG}', version='${RTD_VERSION}' (branch='${{ github.ref_name }}')..."
-          HTTP_CODE=$(curl -sS -o /tmp/rtd_resp.json -w "%{http_code}" \
+          HTTP_CODE=$(curl -sS -L -o /tmp/rtd_resp.json -w "%{http_code}" \
             -X POST \
             -H "Authorization: Token ${RTD_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            "https://readthedocs.org/api/v3/projects/${SLUG}/versions/${RTD_VERSION}/builds/" \
-            -d "{}")
+            "https://app.readthedocs.org/api/v3/projects/${SLUG}/versions/${RTD_VERSION}/builds/")
 
           echo "Read the Docs HTTP status: ${HTTP_CODE}"
           cat /tmp/rtd_resp.json || true
