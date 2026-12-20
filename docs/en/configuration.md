@@ -22,15 +22,18 @@ Configuration system: **ConfigManager** in [ccbt/config/config.py](https://githu
 | `[ipfs]` | IPFS gateway and discovery behavior | `IPFSConfig` |
 | `[limits]` | Global/per-torrent/per-peer rate limits and scheduler | `LimitsConfig` |
 | `[media]` | Media streaming and token settings | `MediaConfig` |
+| `[messenger]` | P2P E2EE messenger, multiuser rooms, blind relays & `.onion` hub | `MessengerConfig` |
 | `[ml]` | Peer selection and piece prediction (ML) | `MLConfig` |
 | `[nat]` | NAT-PMP, UPnP, and port mapping strategy | `NATConfig` |
 | `[network]` | Connections, timeouts, listen ports, pool control, socket tuning | `NetworkConfig` |
 | `[observability]` | Logging, metrics, event bus controls | `ObservabilityConfig` |
 | `[optimization]` | Profile-based performance tuning defaults | `OptimizationConfig` |
 | `[plugins]` | Plugin enablement and auto-load behavior | `PluginsConfig` |
+| `[proxy]` | HTTP/SOCKS5 proxy routing including `proxy_for_peers` | `ProxyConfig` |
 | `[queue]` | Active torrent limits, priority, and bandwidth allocation | `QueueConfig` |
 | `[security]` | Encryption, peer validation, and protection controls | `SecurityConfig` |
 | `[strategy]` | Piece selection, endgame, streaming and sequencing | `StrategyConfig` |
+| `[tor]` | Zero-leak Tor onion routing, `IsolateSOCKSAuth` & v3 hidden services | `TorConfig` |
 | `[ui]` | Locale and localization behavior | `UIConfig` |
 | `[webtorrent]` | WebTorrent enablement and endpoint defaults | `WebTorrentConfig` |
 | `[xet_sync]` | XET sync enable, gossip, consensus and merge policy | `XetSyncConfig` |
@@ -129,9 +132,14 @@ Disk config model: `DiskConfig` in [ccbt/models.py](https://github.com/ccBittorr
 
 ### XET Sync Configuration
 
-Section `[xet_sync]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml): XET enable, check interval, default sync mode, git versioning, discovery toggles, consensus, conflict resolution. Model: `XetSyncConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py).
+Section `[xet_sync]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml): XET enable, check interval, default sync mode, git versioning, discovery toggles, consensus, conflict resolution, and **Configurable XET Magic**. Model: `XetSyncConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py).
 
 **Defaults:** `disk.xet_chunk_target_size` is fixed at **65536**. LPD, gossip, multicast, and flooding default to **off** until a two-node proof exists for that mechanism. `hash_algorithm_policy` defaults to `require_configured` (BLAKE3 suite only).
+
+**Configurable XET Magic & Private Swarm Isolation:**
+- `xet_magic_mode`: `"hf_default"` (standard Hugging Face `HFRepoMetaData` v2 wire compatibility), `"custom_header"` (private 32-byte shard tag + xorb header magic), or `"custom_keyed"` (derives private BLAKE3 domain keys and permuted Gearhash table so chunks, CAS tags, and Messenger swarm rooms are cryptographically isolated).
+- `xet_custom_magic_hex` / `xet_custom_magic_secret`: Secret hex or passphrase material used when `xet_magic_mode != "hf_default"`.
+- `xet_reject_magic_mismatch`: Reject peers advertising an incompatible magic profile (`true` by default).
 
 ### Strategy Configuration
 
@@ -307,7 +315,37 @@ fail_closed_on_parse_errors = false
 
 ### Proxy Configuration
 
-Section `[proxy]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml): HTTP proxy enable, host, port, auth, use for trackers/peers/webseeds, bypass list. Model: `ProxyConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py).
+Section `[proxy]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml): HTTP/SOCKS5 proxy enable, `proxy_type` (`http` | `socks4` | `socks5`), host, port, credentials, `proxy_for_trackers`, `proxy_for_peers`, `proxy_for_webseeds`, and `proxy_bypass_list`. When `enable_proxy = true` and `proxy_for_peers = true`, outbound TCP and TLS peer connections across `AsyncPeerConnection`, `ConnectionPool`, and `SSLPeerConnection` dial through the configured proxy. Model: `ProxyConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py).
+
+### Tor Onion Routing Configuration
+
+Section `[tor]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml) configures zero-leak Tor onion routing, `IsolateSOCKSAuth` stream isolation, and ControlPort v3 hidden service seeding (`TorConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py)):
+
+```toml
+[tor]
+enabled = false
+socks_host = "127.0.0.1"
+socks_port = 9050
+privacy_mode = "tor_strict"         # "disabled" | "tor_strict" | "tor_onion_only" | "tor_hybrid"
+stream_isolation = "per_swarm"      # "per_swarm" | "per_subsystem" | "single_circuit"
+control_enabled = false
+control_host = "127.0.0.1"
+control_port = 9051
+control_cookie_path = ""
+control_password = ""
+enable_onion_seeding = false
+onion_virtual_port = 6881
+```
+
+Environment variables: `CCBT_TOR_ENABLED`, `CCBT_TOR_SOCKS_HOST`, `CCBT_TOR_SOCKS_PORT`, `CCBT_TOR_PRIVACY_MODE`, `CCBT_TOR_STREAM_ISOLATION`, `CCBT_TOR_CONTROL_ENABLED`, `CCBT_TOR_CONTROL_PORT`, `CCBT_TOR_ENABLE_ONION_SEEDING`. See [Tor & Onion Anonymity](tor-anonymity.md).
+
+### P2P E2EE Messenger & Chatroom Configuration
+
+Section `[messenger]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml) configures 1:1 & multiuser Sender-Key E2EE chatrooms, Blind Secure Relays, CEK attachment encryption, live XET workspace updates, and self-hosted `OnionRoomHub` mailboxes (`MessengerConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py)). See [P2P Messenger & Chatrooms](messenger.md).
+
+### IPFS Configuration
+
+Section `[ipfs]` in [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml) configures Kubo HTTP RPC (`api_url`), public gateway fallbacks (`gateway_urls`), automatic CID pinning, and embedded local CIDv1 blockstore fallback (`IPFSConfig` in [ccbt/models.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/models.py)).
 
 ### ML Configuration
 
@@ -518,5 +556,24 @@ Per-torrent configuration is persisted in:
 - **Peer discovery and pool:** `network.max_concurrent_connection_attempts` limits parallel outbound TCP attempts (reduces socket exhaustion). On Windows, connection pool warmup may be disabled automatically to avoid semaphore timeouts; see logs if you see “warmup disabled”.
 - **Tracker failures:** `network.tracker_payload_failure_quarantine_seconds` and `network.tracker_network_failure_quarantine_seconds` control backoff when announces return invalid payloads (for example HTML error pages) or network errors.
 - **Remote choke stall recovery:** `network.peer_choked_hard_timeout_seconds`, `network.peer_choked_anchor_timeout_seconds`, `network.peer_choked_solo_grace_seconds`, and optional `network.peer_choked_solo_grace_zero_bytes_cap_seconds` tune how long the client waits for a remote **UNCHOKE** before disconnecting and retrying other peers. Defaults favor keeping a single TCP path alive when discovery is weak; see [Network troubleshooting](network-troubleshooting.md).
+
+### Download performance defaults (retuned)
+
+Measured on a stalled public torrent (~16 KiB/s, 1–2 peers) and gated on the
+local synthetic-swarm harness (`ccbt/performance/swarm_sim.py`):
+
+- `network.peer_choked_solo_grace_zero_bytes_cap_seconds` **45** (was 0/disabled): a
+  peer that has delivered zero bytes is evicted after 45s of remote choke even
+  under solo grace, and a replacement is dialed immediately.
+- `network.choke_only_slot_replacement_enabled` **true** (was false), including a
+  small-swarm path when no peer is requestable and candidates are queued.
+- `network.pipeline_max_depth` **48** (was 128); adaptive depth is additionally
+  capped by measured per-peer throughput (BDP) so a slow peer cannot accumulate
+  an undrainable 48-deep pipeline at 22.5s timeouts.
+- `discovery.announce_max_trackers_per_round` **10** (was 0 = all ~36 at once),
+  rotating across rounds, with `discovery.announce_round_deadline_s` (20s)
+  cancelling hung trackers.
+- `disk.checkpoint_on_piece` **false** (was true); checkpoints are coalesced to
+  at most one per `disk.checkpoint_interval` and the periodic loop remains.
 
 For detailed performance tuning, see [Performance Tuning Guide](performance.md).

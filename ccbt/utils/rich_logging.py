@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 try:
     from rich.console import Console as RichConsole
     from rich.logging import RichHandler as _RichHandler
+    from rich.markup import escape as _rich_escape
     from rich.text import Text
 
     _RICH_AVAILABLE = True
@@ -25,6 +26,9 @@ except ImportError:
     # Fallback classes
     class RichHandler(logging.Handler):  # type: ignore[misc]
         """Fallback RichHandler when rich is not available."""
+
+    def _rich_escape(text: str) -> str:
+        return text
 
     RichConsole = None  # type: ignore[assignment,misc]
     Text = None  # type: ignore[assignment,misc]
@@ -85,14 +89,18 @@ class CorrelationRichHandler(RichHandler):  # type: ignore[misc]
 
         # Set default console if not provided
         if console is None:
-            # CRITICAL: Explicitly enable markup processing and color system in Rich Console
+            import os
             import sys
 
+            is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+            force_rich = os.environ.get("CCBT_FORCE_RICH") == "1"
             console = RichConsole(
                 file=sys.stdout,
                 markup=True,
-                force_terminal=True,
-                color_system="auto",  # Auto-detect color system (256 colors, truecolor, etc.)
+                force_terminal=bool(is_tty or force_rich),
+                no_color=not (is_tty or force_rich),
+                legacy_windows=False,
+                color_system="auto" if (is_tty or force_rich) else None,
             )
 
         self.show_colors = show_colors
@@ -125,6 +133,8 @@ class CorrelationRichHandler(RichHandler):  # type: ignore[misc]
 
     def emit(self, record: logging.LogRecord) -> None:
         """Emit a log record with correlation ID, method name coloring, and action text coloring."""
+        orig_msg = record.msg
+        orig_args = record.args
         try:
             # Add correlation ID to record (lazy import to avoid circular dependency)
             if not hasattr(record, "correlation_id"):
@@ -137,50 +147,45 @@ class CorrelationRichHandler(RichHandler):  # type: ignore[misc]
 
             # Process message with colorization if Rich is available
             if _RICH_AVAILABLE:
-                # Format message with Rich markup
-                # RichHandler should process this if markup=True is set on both console and handler
                 original_msg = record.getMessage()
                 func_name = getattr(record, "funcName", "unknown")
 
-                # Step 1: Colorize action text in the message (bright cyan)
-                colored_msg = self._colorize_action_text(original_msg)
-
-                # Step 2: Add pink-colored method name at the beginning
-                # Format: [#ff69b4]method_name[/#ff69b4] message
-                # Using hex color #ff69b4 (hot pink) as Rich doesn't have "pink" as a named color
+                # Escape literal brackets in runtime values (torrent names like
+                # `[AppDoze]`, list reprs, IPv6 `[::1]`) BEFORE injecting Rich
+                # markup tags so RichHandler never raises MarkupError!
+                safe_msg = (
+                    original_msg
+                    if getattr(record, "rich_markup", False)
+                    else _rich_escape(original_msg)
+                )
+                colored_msg = self._colorize_action_text(safe_msg)
                 method_name = format_log_method_name(func_name)
                 if method_name and method_name != colored_msg:
                     formatted_msg = f"{method_name} {colored_msg}"
                 else:
                     formatted_msg = colored_msg
 
-                # Set the formatted message with markup
-                # RichHandler will process this through its LogRender if markup is enabled
                 record.msg = formatted_msg
-                record.args = ()  # Clear args since we've formatted the message
+                record.args = ()
 
-            # Call parent emit - RichHandler will format and render
-            # Both console.markup=True and handler.markup=True are set in __init__
             super().emit(record)
         except Exception:
-            # Note: Prevent circular logging errors
-            # If logging fails, don't try to log the error (which could fail again)
-            # Instead, silently ignore or use sys.stderr as last resort
             self.handleError(record)
+        finally:
+            # Restore original record payload so downstream file handlers / caplog
+            # never see injected [#ff69b4] Rich markup tags.
+            record.msg = orig_msg
+            record.args = orig_args
 
     def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802  # Override parent method
         """Handle errors during logging to prevent circular errors."""
-        # Use sys.stderr directly to avoid any logging framework
         import sys
 
         try:
-            sys.stderr.write(
-                f"Logging error (suppressed to prevent circular errors): "
-                f"{record.levelname} {record.name}: {record.getMessage()}\n"
-            )
+            plain = strip_rich_markup(record.getMessage())
+            sys.stderr.write(f"{record.levelname} {record.name}: {plain}\n")
             sys.stderr.flush()
         except Exception:
-            # Last resort: completely silent failure
             pass
 
 
@@ -282,17 +287,19 @@ def create_rich_handler(
         return handler
 
     if console is None:
-        # Note: Create Rich Console with file=sys.stdout and explicit markup=True
-        # This ensures immediate output without buffering and proper markup processing
+        import os
         import sys
 
+        is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        force_rich = os.environ.get("CCBT_FORCE_RICH") == "1"
         console = RichConsole(
             file=sys.stdout,
-            force_terminal=True,  # Force terminal output even if redirected
-            force_interactive=False,  # Don't force interactive mode (avoids prompts)
-            width=None,  # Auto-detect width
-            legacy_windows=False,  # Use modern Windows terminal handling
-            markup=True,  # CRITICAL: Explicitly enable markup processing
+            force_terminal=bool(is_tty or force_rich),
+            force_interactive=False,
+            no_color=not (is_tty or force_rich),
+            width=None if is_tty else 200,
+            legacy_windows=False,
+            markup=True,
         )
 
     return CorrelationRichHandler(

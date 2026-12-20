@@ -116,7 +116,7 @@ class Plugin(ABC):
             except ValueError:
                 pass
 
-    async def emit_hook(self, hook_name: str, *args, **kwargs) -> list[Any]:
+    async def emit_hook(self, hook_name: str, *args: Any, **kwargs: Any) -> list[Any]:
         """Emit a hook and collect results."""
         results = []
         if hook_name in self._hooks:
@@ -306,7 +306,7 @@ class PluginManager:
             msg = f"Failed to stop plugin '{plugin_name}': {e}"
             raise PluginError(msg) from e
 
-    async def emit_hook(self, hook_name: str, *args, **kwargs) -> list[Any]:
+    async def emit_hook(self, hook_name: str, *args: Any, **kwargs: Any) -> list[Any]:
         """Emit a global hook.
 
         Args:

@@ -24,49 +24,7 @@ ccBitTorrent fournit plusieurs points d'entrée pour différents cas d'utilisati
 
 ## Architecture du Système
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    ccBitTorrent Architecture                     │
-├─────────────────────────────────────────────────────────────────┤
-│  CLI Interface                                                  │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Basic     │ │ Interactive │ │  Dashboard   │              │
-│  │   Commands  │ │     CLI     │ │   (TUI)     │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Session Management                                             │
-│  ┌─────────────────────────────────────────────────────────────┐ │
-│  │              AsyncSessionManager                           │ │
-│  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │ │
-│  │  │   Config    │ │   Events    │ │  Checkpoint │          │ │
-│  │  │  Manager    │ │   System    │ │   Manager   │          │ │
-│  │  └─────────────┘ └─────────────┘ └─────────────┘          │ │
-│  └─────────────────────────────────────────────────────────────┘ │
-├─────────────────────────────────────────────────────────────────┤
-│  Core Components                                                │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │    Peer     │ │    Piece    │ │    Disk     │              │
-│  │  Connection │ │   Manager   │ │     I/O     │              │
-│  │  Manager    │ │             │ │   Manager   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Tracker   │ │     DHT     │ │  Metadata   │              │
-│  │   Client    │ │   Manager   │ │  Exchange   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Network Layer                                                  │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │    TCP      │ │     UDP     │ │   WebRTC    │              │
-│  │ Connections │ │  Trackers   │ │ (WebTorrent)│              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-├─────────────────────────────────────────────────────────────────┤
-│  Monitoring & Observability                                     │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐              │
-│  │   Metrics   │ │   Alerts    │ │   Tracing   │              │
-│  │  Collector  │ │   Manager   │ │   Manager   │              │
-│  └─────────────┘ └─────────────┘ └─────────────┘              │
-└─────────────────────────────────────────────────────────────────┘
-```
+![ccBitTorrent System Architecture](../assets/screenshots/diagrams/system-architecture.png)
 
 ## Composants Principaux
 
@@ -180,49 +138,7 @@ Opérations disque optimisées avec plusieurs stratégies. Le système d'I/O dis
 
 ### Processus de Téléchargement
 
-```
-1. Chargement du Torrent
-   ┌─────────────┐
-   │ Torrent File│ ──┐
-   │ or Magnet   │   │
-   └─────────────┘   │
-                     │
-2. Annonce Tracker   │
-   ┌─────────────┐   │
-   │   Tracker  │ ◄──┘
-   │   Client   │
-   └─────────────┘
-           │
-           ▼
-3. Découverte de Pairs
-   ┌─────────────┐
-   │    DHT     │
-   │   Manager  │
-   └─────────────┘
-           │
-           ▼
-4. Connexions de Pairs
-   ┌─────────────┐
-   │    Peer    │
-   │ Connection │
-   │   Manager  │
-   └─────────────┘
-           │
-           ▼
-5. Sélection de Pièces
-   ┌─────────────┐
-   │    Piece    │
-   │   Manager   │
-   └─────────────┘
-           │
-           ▼
-6. Transfert de Données
-   ┌─────────────┐
-   │    Disk     │
-   │     I/O     │
-   │   Manager   │
-   └─────────────┘
-```
+![Download & Verification Pipeline](../assets/screenshots/diagrams/download-pipeline.png)
 
 ### Système d'Événements
 
@@ -401,38 +317,7 @@ L'intégration du protocole IPFS fournit l'adressage de contenu décentralisé e
 
 ### Points d'Intégration
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    IPFS Protocol Integration                  │
-├─────────────────────────────────────────────────────────────┤
-│  Session Manager                                             │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │         AsyncSessionManager                           │  │
-│  │  ┌─────────────────────────────────────────────────┐ │  │
-│  │  │         ProtocolManager                         │ │  │
-│  │  │  ┌──────────────┐  ┌──────────────┐           │ │  │
-│  │  │  │ BitTorrent   │  │    IPFS      │           │ │  │
-│  │  │  │  Protocol    │  │  Protocol    │           │ │  │
-│  │  │  └──────────────┘  └──────────────┘           │ │  │
-│  │  └─────────────────────────────────────────────────┘ │  │
-│  └───────────────────────────────────────────────────────┘  │
-├─────────────────────────────────────────────────────────────┤
-│  IPFS Protocol                                               │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │   HTTP API   │  │   Pubsub     │  │     DHT      │     │
-│  │  Client      │  │  Messaging   │  │  Discovery   │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘     │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │   Content    │  │   Gateway    │  │   Pinning    │     │
-│  │  Operations  │  │   Fallback   │  │   Manager    │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘     │
-├─────────────────────────────────────────────────────────────┤
-│  IPFS Daemon (External)                                      │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │  IPFS Node (libp2p, Bitswap, DHT, Gateway)          │  │
-│  └───────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-```
+![IPFS Protocol Integration](../assets/screenshots/diagrams/ipfs-integration.png)
 
 ### Cycle de Vie du Protocole
 
@@ -501,36 +386,6 @@ La configuration IPFS fait partie du modèle `Config` principal. Voir la documen
 
 ### Diagramme de Séquence
 
-```
-Session Manager          IPFS Protocol          IPFS Daemon
-     │                         │                      │
-     │  start()                │                      │
-     ├────────────────────────>│                      │
-     │                         │  connect()           │
-     │                         ├─────────────────────>│
-     │                         │  id()                │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │                         │                      │
-     │  add_content()           │                      │
-     ├────────────────────────>│  add_bytes()         │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │  <CID>                  │                      │
-     │<────────────────────────┤                      │
-     │                         │                      │
-     │  get_content(CID)       │                      │
-     ├────────────────────────>│  cat(CID)            │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │  <content>               │                      │
-     │<────────────────────────┤                      │
-     │                         │                      │
-     │  stop()                  │                      │
-     ├────────────────────────>│  close()             │
-     │                         ├─────────────────────>│
-     │                         │<─────────────────────┤
-     │                         │                      │
 ```
 
 Pour des informations plus détaillées sur des composants spécifiques, voir les fichiers de documentation individuels et le code source.

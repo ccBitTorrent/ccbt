@@ -319,10 +319,16 @@ class AsyncTorrentSession:
             or 10.0,
         )
         self._swarm_connect_phase_started_monotonic: Optional[float] = None
+        self._ramp_metrics: Optional[Any] = None
         # Task tracking for piece verification and download completion
         # These are sets to track asyncio tasks and prevent garbage collection
         self._piece_verified_tasks: set[asyncio.Task[None]] = set()
         self._download_complete_tasks: set[asyncio.Task[None]] = set()
+        # Bound concurrent piece-verified handlers (disk writes + HAVE
+        # broadcasts); without this, dozens of handlers ran at once during
+        # bursts and starved the event loop (measured in asyncio dumps).
+        self._piece_verified_semaphore = asyncio.Semaphore(4)
+        self._last_piece_checkpoint_monotonic: float = 0.0
 
         # Session state
         if isinstance(torrent_data, TorrentInfoModel):
@@ -1104,6 +1110,19 @@ class AsyncTorrentSession:
             self._peer_count_low_recovery_task = None
         self._peer_count_low_recovery_started_monotonic.pop(info_hash_key, None)
 
+    def _ensure_ramp_metrics(self) -> Optional[Any]:
+        """Lazily bind ``RampMetrics`` to ``_swarm_connect_phase_started_monotonic``."""
+        start = self._swarm_connect_phase_started_monotonic
+        if start is None:
+            return None
+        ramp = getattr(self, "_ramp_metrics", None)
+        if ramp is None or getattr(ramp, "started_monotonic", None) != float(start):
+            from ccbt.performance.acceleration import RampMetrics
+
+            ramp = RampMetrics(started_monotonic=float(start))
+            self._ramp_metrics = ramp
+        return ramp
+
     def _touch_swarm_usefulness_latency_metrics(
         self, requestable_peers: int, productive_peers: int
     ) -> None:
@@ -1116,6 +1135,10 @@ class AsyncTorrentSession:
         now = time.monotonic()
         elapsed = now - float(start)
         m = self._peer_discovery_metrics
+        ramp = self._ensure_ramp_metrics()
+        if ramp is not None:
+            ramp.touch_requestable(requestable_peers, now=now)
+            m["ramp_metrics"] = ramp.snapshot()
         if requestable_peers > 0 and m.get("time_to_first_requestable_s") is None:
             m["time_to_first_requestable_s"] = elapsed
             with contextlib.suppress(Exception):
@@ -1149,15 +1172,23 @@ class AsyncTorrentSession:
         total = int(getattr(self.piece_manager, "num_pieces", 0) or 0)
         if verified is None or total <= 0:
             return
-        elapsed = time.monotonic() - float(start)
+        now = time.monotonic()
+        elapsed = now - float(start)
         m = self._peer_discovery_metrics
-        if len(verified) > 0 and m.get("time_to_first_piece_s") is None:
-            m["time_to_first_piece_s"] = elapsed
-            with contextlib.suppress(Exception):
-                get_metrics_collector().record_histogram(
-                    "peer_discovery_time_to_first_piece_s", float(elapsed)
-                )
+        ramp = self._ensure_ramp_metrics()
+        if len(verified) > 0:
+            if ramp is not None:
+                ramp.touch_first_piece(now=now)
+            if m.get("time_to_first_piece_s") is None:
+                m["time_to_first_piece_s"] = elapsed
+                with contextlib.suppress(Exception):
+                    get_metrics_collector().record_histogram(
+                        "peer_discovery_time_to_first_piece_s", float(elapsed)
+                    )
         fraction = len(verified) / total
+        if ramp is not None:
+            ramp.touch_progress(fraction, now=now)
+            m["ramp_metrics"] = ramp.snapshot()
         for pct, key in (
             (10, "time_to_10pct_s"),
             (50, "time_to_50pct_s"),
@@ -5693,6 +5724,11 @@ class AsyncTorrentSession:
             await self.on_complete()
 
     async def _on_piece_verified(self, piece_index: int) -> None:
+        """Handle piece verification (bounded concurrency, see semaphore)."""
+        async with self._piece_verified_semaphore:
+            await self._on_piece_verified_inner(piece_index)
+
+    async def _on_piece_verified_inner(self, piece_index: int) -> None:
         """Handle piece verification."""
         with contextlib.suppress(Exception):
             self._touch_piece_progress_metrics()
@@ -5831,15 +5867,22 @@ class AsyncTorrentSession:
             # PEX manager will handle peer discovery
             pass
 
-        # Save checkpoint after piece verification if enabled
+        # Save checkpoint after piece verification if enabled, coalesced:
+        # at most one piece-triggered checkpoint per checkpoint_interval
+        # window (the periodic checkpoint loop covers the rest). Writing a
+        # full checkpoint per verified piece was pure disk churn at speed.
         if self.config.disk.checkpoint_enabled and self.config.disk.checkpoint_on_piece:
-            try:
-                await self._save_checkpoint()
-            except Exception as e:
-                self.logger.warning(
-                    "Failed to save checkpoint after piece verification: %s",
-                    e,
-                )
+            now_mono = time.monotonic()
+            interval = max(5.0, float(self.config.disk.checkpoint_interval or 30.0))
+            if now_mono - self._last_piece_checkpoint_monotonic >= interval:
+                self._last_piece_checkpoint_monotonic = now_mono
+                try:
+                    await self._save_checkpoint()
+                except Exception as e:
+                    self.logger.warning(
+                        "Failed to save checkpoint after piece verification: %s",
+                        e,
+                    )
 
     async def get_status(self) -> dict[str, Any]:
         """Get current torrent status."""
@@ -7857,6 +7900,206 @@ class AsyncSessionManager:
         """Return the session DHT client for cold tonic link discovery, or None."""
         return getattr(self, "dht_client", None)
 
+    def get_ipfs_protocol_instance(
+        self, *, create_if_missing: bool = False
+    ) -> Optional[Any]:
+        """Return the registered ``IPFSProtocol`` instance, optionally creating it."""
+        from ccbt.protocols.base import ProtocolManager, ProtocolType
+        from ccbt.protocols.ipfs import IPFSProtocol
+
+        if self.protocol_manager is not None:
+            existing = self.protocol_manager.get_protocol(ProtocolType.IPFS)
+            if isinstance(existing, IPFSProtocol):
+                return existing
+
+        if not create_if_missing:
+            return None
+
+        if self.protocol_manager is None:
+            self.protocol_manager = ProtocolManager()
+        ipfs_protocol = IPFSProtocol(
+            session_manager=self,
+            enable_local_fallback=True,
+        )
+        ipfs_protocol.configure_from_config(self.config)
+        ipfs_protocol.activate_embedded()
+        self.protocol_manager.register_protocol(ipfs_protocol)
+        return ipfs_protocol
+
+    async def enable_ipfs_protocol(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Ensure IPFS protocol is active and optionally probe Kubo RPC."""
+        ipfs_protocol = self.get_ipfs_protocol_instance(create_if_missing=True)
+        if ipfs_protocol is None:
+            msg = "Failed to initialize IPFSProtocol instance"
+            raise RuntimeError(msg)
+        if probe_daemon:
+            await ipfs_protocol.start_managed(probe_timeout=1.5)
+        else:
+            ipfs_protocol.activate_embedded()
+        return ipfs_protocol.get_status_summary()
+
+    def get_messenger_service(self) -> Any:
+        """Return or lazily initialize the session's ``P2PMessengerService``."""
+        from ccbt.messenger.service import P2PMessengerService
+        from ccbt.storage.xet_magic import get_xet_magic_registry
+
+        get_xet_magic_registry().configure_from_config(self.config)
+        svc = getattr(self, "_messenger_service", None)
+        if svc is None:
+            ipfs_proto = self.get_ipfs_protocol_instance(create_if_missing=False)
+            svc = P2PMessengerService(
+                config=self.config,
+                ipfs_protocol=ipfs_proto,
+            )
+            self._messenger_service = svc
+        else:
+            ipfs_proto = self.get_ipfs_protocol_instance(create_if_missing=False)
+            if ipfs_proto is not None:
+                svc.set_ipfs_protocol(ipfs_proto)
+        return svc
+
+    def get_tor_controller(self, *, create_if_missing: bool = True) -> Any:
+        """Return or lazily initialize the session's ``TorController``."""
+        from ccbt.proxy.tor_controller import TorController
+
+        ctrl = getattr(self, "_tor_controller", None)
+        if ctrl is None and create_if_missing:
+            tor_cfg = getattr(self.config, "tor", None)
+            ctrl = TorController(
+                host=str(getattr(tor_cfg, "control_host", "127.0.0.1"))
+                if tor_cfg
+                else "127.0.0.1",
+                port=int(getattr(tor_cfg, "control_port", 9051)) if tor_cfg else 9051,
+                password=getattr(tor_cfg, "control_password", None)
+                if tor_cfg
+                else None,
+                cookie_file=getattr(tor_cfg, "control_cookie_file", None)
+                if tor_cfg
+                else None,
+            )
+            self._tor_controller = ctrl
+        return ctrl
+
+    def get_primary_onion_host(self) -> Optional[str]:
+        """Return active BitTorrent v3 ``.onion`` hostname if provisioned."""
+        ctrl = getattr(self, "_tor_controller", None)
+        if ctrl is None:
+            return None
+        for svc in ctrl.active_services:
+            if svc.purpose == "bittorrent":
+                return svc.onion_host
+        if ctrl.active_services:
+            return ctrl.active_services[0].onion_host
+        return None
+
+    async def get_tor_status(self) -> dict[str, Any]:
+        """Return combined Tor anonymity posture and ControlPort status."""
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        ctrl = getattr(self, "_tor_controller", None)
+        active_services = [s.to_dict() for s in ctrl.active_services] if ctrl else []
+        posture = TorAnonymityGuard.get_posture_report(
+            self.config, active_onion_services=active_services
+        )
+        tor_cfg = getattr(self.config, "tor", None)
+        if tor_cfg and getattr(tor_cfg, "control_enabled", False):
+            ctrl = self.get_tor_controller(create_if_missing=True)
+            posture["control"] = await ctrl.get_status()
+            posture["onion_services"] = posture["control"].get(
+                "onion_services", active_services
+            )
+        else:
+            posture["control"] = {"connected": False, "enabled": False}
+        posture["primary_onion_host"] = self.get_primary_onion_host()
+        return posture
+
+    async def configure_tor(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        privacy_mode: Optional[str] = None,
+        socks_host: Optional[str] = None,
+        socks_port: Optional[int] = None,
+        control_enabled: Optional[bool] = None,
+        control_host: Optional[str] = None,
+        control_port: Optional[int] = None,
+        control_password: Optional[str] = None,
+        enable_onion_seeding: Optional[bool] = None,
+        stream_isolation: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Update runtime Tor configuration and refresh ControlPort / Onion Services."""
+        tor_cfg = self.config.tor
+        if enabled is not None:
+            tor_cfg.enabled = bool(enabled)
+            if not tor_cfg.enabled:
+                tor_cfg.privacy_mode = "disabled"
+            elif tor_cfg.privacy_mode == "disabled":
+                tor_cfg.privacy_mode = "tor_strict"
+        if privacy_mode is not None:
+            tor_cfg.privacy_mode = tor_cfg.validate_privacy_mode(privacy_mode)
+            tor_cfg.enabled = tor_cfg.privacy_mode != "disabled"
+        if socks_host is not None:
+            tor_cfg.socks_host = str(socks_host).strip()
+        if socks_port is not None:
+            tor_cfg.socks_port = int(socks_port)
+        if control_enabled is not None:
+            tor_cfg.control_enabled = bool(control_enabled)
+        if control_host is not None:
+            tor_cfg.control_host = str(control_host).strip()
+        if control_port is not None:
+            tor_cfg.control_port = int(control_port)
+        if control_password is not None:
+            tor_cfg.control_password = (
+                control_password if control_password.strip() else None
+            )
+        if enable_onion_seeding is not None:
+            tor_cfg.enable_onion_seeding = bool(enable_onion_seeding)
+        if stream_isolation is not None:
+            tor_cfg.stream_isolation = tor_cfg.validate_stream_isolation(
+                stream_isolation
+            )
+
+        existing_ctrl = getattr(self, "_tor_controller", None)
+        if (
+            not tor_cfg.enabled or not tor_cfg.control_enabled
+        ) and existing_ctrl is not None:
+            await existing_ctrl.close()
+            self._tor_controller = None
+        return await self.get_tor_status()
+
+    async def rotate_tor_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate SOCKS5 isolation credentials and trigger ``SIGNAL NEWNYM`` on ControlPort."""
+        from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+
+        gen = get_tor_isolation_manager().rotate_all()
+        tor_cfg = getattr(self.config, "tor", None)
+        if tor_cfg and getattr(tor_cfg, "control_enabled", False):
+            ctrl = self.get_tor_controller(create_if_missing=True)
+            res = await ctrl.rotate_circuits(force=force)
+            return {**res, "isolation_generation": gen}
+        return {
+            "rotated": True,
+            "isolation_generation": gen,
+            "newnym": "control_disabled",
+        }
+
+    async def disable_ipfs_protocol(self) -> dict[str, Any]:
+        """Stop IPFS protocol runtime while preserving persisted pin/block store."""
+        ipfs_protocol = self.get_ipfs_protocol_instance(create_if_missing=False)
+        if ipfs_protocol is not None:
+            await ipfs_protocol.stop()
+            return ipfs_protocol.get_status_summary()
+        return {
+            "enabled": False,
+            "daemon_connected": False,
+            "local_fallback_active": False,
+            "mode": "disconnected",
+            "state": "disconnected",
+            "peer_count": 0,
+            "content_count": 0,
+            "pinned_count": 0,
+        }
+
     async def start(self) -> None:
         """Start the async session manager.
 
@@ -7919,11 +8162,20 @@ class AsyncSessionManager:
                     exc_info=True,
                 )
 
-        self.nat_manager = self._make_nat_manager()
-        self._task_supervisor.create_task(
-            start_nat_manager(),
-            name="manager_nat_startup",
-        )
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        if TorAnonymityGuard.allows_nat_mapping(self.config):
+            self.nat_manager = self._make_nat_manager()
+            self._task_supervisor.create_task(
+                start_nat_manager(),
+                name="manager_nat_startup",
+            )
+        else:
+            self.nat_manager = None
+            self.logger.info(
+                "Skipping NAT UPnP/NAT-PMP startup under Tor privacy mode (%s)",
+                TorAnonymityGuard.get_privacy_mode(self.config),
+            )
 
         # OPTIMIZATION: Start network components in parallel (TCP server, UDP tracker, DHT)
         # These components don't need port mapping to complete - they only need external port
@@ -7933,11 +8185,51 @@ class AsyncSessionManager:
         # TCP server for incoming peer connections
         async def start_tcp_server() -> None:
             try:
+                tor_bind = TorAnonymityGuard.resolve_tcp_bind_interface(
+                    self.config,
+                    getattr(self.config.network, "listen_interface", None),
+                )
+                if tor_bind is None:
+                    self.logger.info(
+                        "Skipping inbound TCP server startup under outbound-only Tor posture"
+                    )
+                    return
+                if (
+                    TorAnonymityGuard.is_strict_anonymous(self.config)
+                    and tor_bind == "127.0.0.1"
+                ):
+                    self.config.network.listen_interface = "127.0.0.1"
                 if self.config.network.enable_tcp:
                     self.tcp_server = self._make_tcp_server()
                     if self.tcp_server:
                         await self.tcp_server.start()
                         self.logger.info("TCP server started successfully")
+                        # Provision v3 .onion service if Tor ControlPort seeding is enabled
+                        tor_cfg = getattr(self.config, "tor", None)
+                        if (
+                            tor_cfg is not None
+                            and getattr(tor_cfg, "enabled", False) is True
+                            and getattr(tor_cfg, "control_enabled", False) is True
+                            and getattr(tor_cfg, "enable_onion_seeding", False) is True
+                        ):
+                            try:
+                                local_port = int(
+                                    getattr(self.tcp_server, "port", None)
+                                    or self.config.network.listen_port_tcp
+                                    or self.config.network.listen_port
+                                )
+                                ctrl = self.get_tor_controller(create_if_missing=True)
+                                await ctrl.add_onion_service(
+                                    local_port,
+                                    virtual_port=self.config.tor.onion_virtual_port,
+                                    private_key_blob=self.config.tor.onion_private_key_blob,
+                                    purpose="bittorrent",
+                                )
+                            except Exception as onion_err:
+                                self.logger.warning(
+                                    "Failed to provision Tor v3 Onion Service on startup: %s",
+                                    onion_err,
+                                )
                         # Emit COMPONENT_STARTED event
                         try:
                             from ccbt.utils.events import Event, emit_event
@@ -7973,6 +8265,13 @@ class AsyncSessionManager:
 
         # UDP tracker client initialization
         async def start_udp_tracker_client() -> None:
+            if not TorAnonymityGuard.allows_udp_trackers(self.config):
+                self.udp_tracker_client = None
+                self.logger.info(
+                    "Skipping UDP tracker client startup under Tor privacy mode (%s)",
+                    TorAnonymityGuard.get_privacy_mode(self.config),
+                )
+                return
             try:
                 from ccbt.session.factories import ComponentFactory
 
@@ -7994,6 +8293,13 @@ class AsyncSessionManager:
 
         # DHT client initialization
         async def start_dht_client() -> None:
+            if not TorAnonymityGuard.allows_dht(self.config):
+                self.dht_client = None
+                self.logger.info(
+                    "Skipping UDP DHT client startup under Tor privacy mode (%s)",
+                    TorAnonymityGuard.get_privacy_mode(self.config),
+                )
+                return
             if self.config.discovery.enable_dht:
                 try:
                     from ccbt.discovery.dht import AsyncDHTClient
@@ -8172,6 +8478,25 @@ class AsyncSessionManager:
                     exc_info=True,
                 )
 
+            try:
+                from ccbt.protocols.base import ProtocolType
+                from ccbt.protocols.ipfs import IPFSProtocol
+
+                if self.protocol_manager.get_protocol(ProtocolType.IPFS) is None:
+                    ipfs_protocol = IPFSProtocol(
+                        session_manager=self,
+                        enable_local_fallback=True,
+                    )
+                    ipfs_protocol.configure_from_config(self.config)
+                    ipfs_protocol.activate_embedded()
+                    self.protocol_manager.register_protocol(ipfs_protocol)
+                    self.logger.info("IPFS protocol registered with protocol manager")
+            except Exception:
+                self.logger.warning(
+                    "Failed to register IPFS protocol with protocol manager",
+                    exc_info=True,
+                )
+
         # Initialize queue manager if enabled
         if self.config.queue.auto_manage_queue:
             try:
@@ -8311,6 +8636,12 @@ class AsyncSessionManager:
         """Stop the async session manager and all components."""
         self._manager_shutting_down = True
         try:
+            tor_ctrl = getattr(self, "_tor_controller", None)
+            if tor_ctrl is not None:
+                with contextlib.suppress(Exception):
+                    await tor_ctrl.close()
+                self._tor_controller = None
+
             # Stop background tasks first (in correct order)
             if self._cleanup_task:
                 try:
@@ -9124,90 +9455,90 @@ class AsyncSessionManager:
             self.logger.debug("Invalid info_hash format: %s", info_hash_hex)
             return False
 
+        # Snapshot the session under the lock, announce outside it: the
+        # announce is a multi-tracker network round and previously held
+        # the session-manager lock for its whole duration, causing 2s
+        # _acquire_lock timeouts on /api/v1/ui/snapshot during stalls.
         async with self.lock:
             session = self.torrents.get(info_hash)
-            if not session:
-                self.logger.debug("Torrent not found: %s", info_hash_hex)
-                return False
+        if not session:
+            self.logger.debug("Torrent not found: %s", info_hash_hex)
+            return False
 
-            # Trigger immediate announce
-            if hasattr(session, "tracker") and session.tracker:
-                try:
-                    # Get torrent_data for announce
-                    # Use _normalized_td if available, otherwise normalize torrent_data
-                    if hasattr(session, "_normalized_td"):
-                        normalized_td = session._normalized_td
-                    elif hasattr(session, "torrent_data"):
-                        # Normalize torrent_data on the fly
-                        if isinstance(session.torrent_data, dict):
-                            normalized_td = session.torrent_data
-                        else:
-                            # Convert model to dict
-                            normalized_td = {
-                                "info_hash": getattr(
-                                    session.torrent_data, "info_hash", None
-                                ),
-                                "name": getattr(session.torrent_data, "name", ""),
-                                "announce": getattr(
-                                    session.torrent_data, "announce", ""
-                                ),
-                            }
+        # Trigger immediate announce
+        if hasattr(session, "tracker") and session.tracker:
+            try:
+                # Get torrent_data for announce
+                # Use _normalized_td if available, otherwise normalize torrent_data
+                if hasattr(session, "_normalized_td"):
+                    normalized_td = session._normalized_td
+                elif hasattr(session, "torrent_data"):
+                    # Normalize torrent_data on the fly
+                    if isinstance(session.torrent_data, dict):
+                        normalized_td = session.torrent_data
                     else:
-                        # Fallback: create minimal dict from info
+                        # Convert model to dict
                         normalized_td = {
-                            "info_hash": getattr(session.info, "info_hash", info_hash),
-                            "name": getattr(session.info, "name", ""),
-                            "announce": "",
-                        }
-
-                    # Try to use AnnounceController if we have all required attributes
-                    # Otherwise, call tracker.announce() directly (for tests/mocks)
-                    has_all_attrs = all(
-                        hasattr(session, attr)
-                        for attr in [
-                            "config",
-                            "output_dir",
-                            "info",
-                            "logger",
-                            "piece_manager",
-                            "checkpoint_manager",
-                            "download_manager",
-                        ]
-                    )
-
-                    if has_all_attrs:
-                        ctx = SessionContext(
-                            config=session.config,
-                            torrent_data=normalized_td,
-                            output_dir=session.output_dir,
-                            info=session.info,
-                            session_manager=self,
-                            logger=session.logger,
-                            piece_manager=session.piece_manager,
-                            peer_manager=getattr(session, "peer_manager", None),
-                            tracker=session.tracker,
-                            dht_client=self.dht_client,
-                            checkpoint_manager=session.checkpoint_manager,
-                            download_manager=session.download_manager,
-                            file_selection_manager=getattr(
-                                session, "file_selection_manager", None
+                            "info_hash": getattr(
+                                session.torrent_data, "info_hash", None
                             ),
-                        )
-                        announce_controller = AnnounceController(
-                            ctx, cast("TrackerClientProtocol", session.tracker)
-                        )  # type: ignore[arg-type]
-                        await announce_controller.announce_initial()
-                    # For mock sessions or when attributes are missing, call tracker.announce() directly
-                    elif asyncio.iscoroutinefunction(session.tracker.announce):
-                        await session.tracker.announce(normalized_td)
-                    else:
-                        session.tracker.announce(normalized_td)
-                    return True
-                except Exception:
-                    self.logger.exception(
-                        "Error forcing announce for %s", info_hash_hex
+                            "name": getattr(session.torrent_data, "name", ""),
+                            "announce": getattr(session.torrent_data, "announce", ""),
+                        }
+                else:
+                    # Fallback: create minimal dict from info
+                    normalized_td = {
+                        "info_hash": getattr(session.info, "info_hash", info_hash),
+                        "name": getattr(session.info, "name", ""),
+                        "announce": "",
+                    }
+
+                # Try to use AnnounceController if we have all required attributes
+                # Otherwise, call tracker.announce() directly (for tests/mocks)
+                has_all_attrs = all(
+                    hasattr(session, attr)
+                    for attr in [
+                        "config",
+                        "output_dir",
+                        "info",
+                        "logger",
+                        "piece_manager",
+                        "checkpoint_manager",
+                        "download_manager",
+                    ]
+                )
+
+                if has_all_attrs:
+                    ctx = SessionContext(
+                        config=session.config,
+                        torrent_data=normalized_td,
+                        output_dir=session.output_dir,
+                        info=session.info,
+                        session_manager=self,
+                        logger=session.logger,
+                        piece_manager=session.piece_manager,
+                        peer_manager=getattr(session, "peer_manager", None),
+                        tracker=session.tracker,
+                        dht_client=self.dht_client,
+                        checkpoint_manager=session.checkpoint_manager,
+                        download_manager=session.download_manager,
+                        file_selection_manager=getattr(
+                            session, "file_selection_manager", None
+                        ),
                     )
-                    return False
+                    announce_controller = AnnounceController(
+                        ctx, cast("TrackerClientProtocol", session.tracker)
+                    )  # type: ignore[arg-type]
+                    await announce_controller.announce_initial()
+                # For mock sessions or when attributes are missing, call tracker.announce() directly
+                elif asyncio.iscoroutinefunction(session.tracker.announce):
+                    await session.tracker.announce(normalized_td)
+                else:
+                    session.tracker.announce(normalized_td)
+                return True
+            except Exception:
+                self.logger.exception("Error forcing announce for %s", info_hash_hex)
+                return False
 
         return False
 
@@ -9383,54 +9714,51 @@ class AsyncSessionManager:
             self.logger.debug("Invalid info_hash format: %s", info_hash_hex)
             return False
 
+        # Pop the session under the lock, then stop it outside the lock:
+        # session.stop() awaits tracker/DHT shutdown and previously held
+        # the session-manager lock for its whole duration, stalling
+        # /api/v1/ui/snapshot behind every torrent removal.
         async with self.lock:
-            session = self.torrents.get(info_hash)
-            if not session:
-                self.logger.debug("Torrent not found: %s", info_hash_hex)
-                return False
+            session = self.torrents.pop(info_hash, None)
+            if session is not None:
+                self._per_torrent_limits.pop(info_hash, None)
+        if not session:
+            self.logger.debug("Torrent not found: %s", info_hash_hex)
+            return False
 
-            # Stop the session
+        # Stop the session (outside the session-manager lock)
+        try:
+            await session.stop()
+        except Exception:
+            self.logger.warning(
+                "Error stopping torrent session %s",
+                info_hash_hex[:12],
+                exc_info=True,
+            )
+
+        # Clear scrape cache for this torrent
+        async with self.scrape_cache_lock:
+            self.scrape_cache.pop(info_hash, None)
+
+        # Remove from queue manager if enabled
+        if self.queue_manager:
             try:
-                await session.stop()
+                await self.queue_manager.remove_torrent(info_hash)
             except Exception:
-                self.logger.warning(
-                    "Error stopping torrent session %s",
-                    info_hash_hex[:12],
-                    exc_info=True,
-                )
+                self.logger.debug("Error removing torrent from queue", exc_info=True)
 
-            # Remove from torrents dict
-            del self.torrents[info_hash]
+        # Invoke callback if set
+        if self.on_torrent_removed:
+            try:
+                if asyncio.iscoroutinefunction(self.on_torrent_removed):
+                    await self.on_torrent_removed(info_hash)
+                else:
+                    self.on_torrent_removed(info_hash)
+            except Exception:
+                self.logger.exception("Error in on_torrent_removed callback")
 
-            # Clear per-torrent rate limits
-            self._per_torrent_limits.pop(info_hash, None)
-
-            # Clear scrape cache for this torrent
-            async with self.scrape_cache_lock:
-                self.scrape_cache.pop(info_hash, None)
-
-            # Remove from queue manager if enabled
-            if self.queue_manager:
-                try:
-                    await self.queue_manager.remove_torrent(info_hash)
-                except Exception:
-                    self.logger.debug(
-                        "Error removing torrent from queue", exc_info=True
-                    )
-
-            # Call callback if set
-            # Invoke callback if set
-            if self.on_torrent_removed:
-                try:
-                    if asyncio.iscoroutinefunction(self.on_torrent_removed):
-                        await self.on_torrent_removed(info_hash)
-                    else:
-                        self.on_torrent_removed(info_hash)
-                except Exception:
-                    self.logger.exception("Error in on_torrent_removed callback")
-
-            self.logger.info("Torrent removed: %s", info_hash_hex)
-            return True
+        self.logger.info("Torrent removed: %s", info_hash_hex)
+        return True
 
     async def start_media_stream(
         self,
@@ -11025,6 +11353,19 @@ class AsyncSessionManager:
 
         piece_manager = getattr(torrent, "piece_manager", None)
         pieces_total = int(getattr(piece_manager, "num_pieces", 0) or 0)
+        if pieces_total <= 0 and info_obj is not None:
+            pieces_total = int(getattr(info_obj, "num_pieces", 0) or 0)
+        verified_set = getattr(piece_manager, "verified_pieces", None)
+        if isinstance(verified_set, (set, frozenset, list, tuple)):
+            pieces_completed = len(verified_set)
+        else:
+            raw_completed = (
+                status_payload.get("pieces_completed", 0) if status_payload else 0
+            )
+            pieces_completed = (
+                int(raw_completed) if isinstance(raw_completed, (int, float)) else 0
+            )
+
         metadata_incomplete = bool(
             getattr(piece_manager, "_metadata_incomplete", False)
         )
@@ -11046,21 +11387,40 @@ class AsyncSessionManager:
             metadata_incomplete=metadata_incomplete,
         )
 
+        total_size = int(getattr(info_obj, "total_size", 0) or 0) if info_obj else 0
+        if total_size <= 0 and status_payload:
+            raw_total = status_payload.get("total_size", 0)
+            if isinstance(raw_total, (int, float)):
+                total_size = int(raw_total)
+        if (
+            total_size <= 0
+            and (byte_counters["downloaded"] + byte_counters["left"]) > 0
+            and not metadata_incomplete
+        ):
+            total_size = int(byte_counters["downloaded"] + byte_counters["left"])
+
         cached_peer_count: Optional[int] = None
         if status_payload:
             raw_peer_count = status_payload.get("connected_peers")
             if isinstance(raw_peer_count, (int, float)):
                 cached_peer_count = int(raw_peer_count)
+
         peer_manager = AsyncSessionManager._resolve_torrent_peer_manager(torrent)
-        if cached_peer_count is None and peer_manager is not None:
+        active_peer_objs: Optional[list[Any]] = None
+        if peer_manager is not None:
             get_active = getattr(peer_manager, "get_active_peers", None)
             if callable(get_active):
                 with contextlib.suppress(Exception):
-                    cached_peer_count = len(get_active())
+                    res_peers = get_active()
+                    if isinstance(res_peers, (list, tuple, set)):
+                        active_peer_objs = list(res_peers)
             if cached_peer_count is None:
-                connections = getattr(peer_manager, "connections", None)
-                if isinstance(connections, dict):
-                    cached_peer_count = len(connections)
+                if active_peer_objs is not None:
+                    cached_peer_count = len(active_peer_objs)
+                else:
+                    connections = getattr(peer_manager, "connections", None)
+                    if isinstance(connections, dict):
+                        cached_peer_count = len(connections)
         if cached_peer_count is None:
             peer_state = getattr(torrent, "peers", None)
             if isinstance(peer_state, dict):
@@ -11072,6 +11432,66 @@ class AsyncSessionManager:
                 )
             else:
                 cached_peer_count = len(peer_state) if peer_state else 0
+
+        def _payload_count(key: str) -> int:
+            if not status_payload:
+                return 0
+            val = status_payload.get(key, 0)
+            return int(val) if isinstance(val, (int, float)) else 0
+
+        if active_peer_objs is not None:
+            active_peers_count = len(active_peer_objs)
+            seeds_connected = 0
+            requestable_peers = 0
+            productive_peers = 0
+            for p in active_peer_objs:
+                ps = getattr(p, "peer_state", None)
+                is_seed = bool(
+                    getattr(p, "is_seed", False) is True
+                    or (ps is not None and getattr(ps, "is_seed", False) is True)
+                )
+                if not is_seed and pieces_total > 0:
+                    p_pieces = getattr(ps, "pieces", None) if ps is not None else None
+                    if (
+                        isinstance(p_pieces, (set, frozenset))
+                        and len(p_pieces) >= pieces_total
+                    ):
+                        is_seed = True
+                if is_seed:
+                    seeds_connected += 1
+                choking = getattr(p, "peer_choking", None)
+                if choking is None and ps is not None:
+                    choking = getattr(
+                        ps, "peer_choking", getattr(ps, "is_choked", True)
+                    )
+                if choking is False:
+                    requestable_peers += 1
+                else:
+                    fast = (
+                        getattr(ps, "bep6_allowed_fast_pieces", None)
+                        if ps is not None
+                        else None
+                    )
+                    if isinstance(fast, (set, frozenset)) and len(fast) > 0:
+                        requestable_peers += 1
+                p_stats = getattr(p, "stats", None)
+                stat_rate = (
+                    getattr(p_stats, "download_rate", 0.0)
+                    if p_stats is not None
+                    else 0.0
+                )
+                conn_rate = getattr(p, "download_rate", 0.0)
+                p_rate = max(
+                    float(stat_rate) if isinstance(stat_rate, (int, float)) else 0.0,
+                    float(conn_rate) if isinstance(conn_rate, (int, float)) else 0.0,
+                )
+                if p_rate > 0.0:
+                    productive_peers += 1
+        else:
+            active_peers_count = _payload_count("active_peers")
+            seeds_connected = _payload_count("seeds_connected")
+            requestable_peers = _payload_count("requestable_peers")
+            productive_peers = _payload_count("productive_peers")
 
         download_rate, upload_rate = AsyncSessionManager.live_transfer_rates(
             torrent,
@@ -11086,7 +11506,20 @@ class AsyncSessionManager:
             "downloaded": byte_counters["downloaded"],
             "uploaded": byte_counters["uploaded"],
             "left": byte_counters["left"],
+            "total_size": total_size,
+            "pieces_completed": pieces_completed,
+            "pieces_total": pieces_total,
             "connected_peers": cached_peer_count,
+            "active_peers": active_peers_count,
+            "seeds_connected": seeds_connected,
+            "requestable_peers": requestable_peers,
+            "productive_peers": productive_peers,
+            "is_private": bool(
+                getattr(torrent, "is_private", False) is True
+                or (
+                    status_payload.get("is_private", False) if status_payload else False
+                )
+            ),
             "output_dir": str(getattr(torrent, "output_dir", "") or ""),
             "torrent_file_path": getattr(torrent, "torrent_file_path", None),
             "magnet_uri": getattr(torrent, "magnet_uri", None),
@@ -11227,20 +11660,54 @@ class AsyncSessionManager:
         self._release_lock()
 
     async def _acquire_lock(self, timeout: float = 2.0) -> bool:
-        """Acquire ``self.lock`` with a timeout so IPC handlers never hang forever."""
+        """Acquire ``self.lock`` with a timeout without leaking ownership on race."""
+        acquire_task = asyncio.ensure_future(self.lock.acquire())
         try:
-            await asyncio.wait_for(self.lock.acquire(), timeout=timeout)
-            return True
+            await asyncio.wait_for(asyncio.shield(acquire_task), timeout=timeout)
         except asyncio.TimeoutError:
+            if acquire_task.done():
+                if not acquire_task.cancelled() and acquire_task.exception() is None:
+                    self._lock_owner = asyncio.current_task()
+                    return True
+            else:
+                acquire_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await acquire_task
+                if (
+                    acquire_task.done()
+                    and not acquire_task.cancelled()
+                    and acquire_task.exception() is None
+                ):
+                    self.lock.release()
             self.logger.warning(
                 "Session manager lock acquire timed out after %.1fs",
                 timeout,
             )
             return False
+        except BaseException:
+            if not acquire_task.done():
+                acquire_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await acquire_task
+            if (
+                acquire_task.done()
+                and not acquire_task.cancelled()
+                and acquire_task.exception() is None
+            ):
+                self.lock.release()
+            raise
+        self._lock_owner = asyncio.current_task()
+        return True
 
     def _release_lock(self) -> None:
-        """Release ``self.lock`` when held by the current task."""
-        if self.lock.locked():
+        """Release ``self.lock`` only when held by the current task (or unowned)."""
+        if not self.lock.locked():
+            self._lock_owner = None
+            return
+        owner = getattr(self, "_lock_owner", None)
+        current = asyncio.current_task()
+        if owner is None or owner is current:
+            self._lock_owner = None
             self.lock.release()
 
     async def get_torrent_count_fast(self, timeout: float = 1.0) -> int:

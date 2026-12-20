@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
+from ccbt.utils.compat import to_thread_compat
 from ccbt.utils.events import Event, EventType, emit_event
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,26 @@ class FolderWatcher:
         self.change_callbacks: list[Callable[[str, str], None]] = []
         self.logger = logging.getLogger(__name__)
 
+    def _snapshot_file_states(self) -> dict[str, float]:
+        """Record baseline mtimes for existing files so polling only emits post-start diffs."""
+        states: dict[str, float] = {}
+        if not self.folder_path.exists():
+            return states
+        try:
+            for file_path in self.folder_path.rglob("*"):
+                if not file_path.is_file():
+                    continue
+                try:
+                    rel = file_path.relative_to(self.folder_path)
+                    if rel.parts and rel.parts[0] in {".git", ".xet"}:
+                        continue
+                    states[str(rel)] = file_path.stat().st_mtime
+                except (OSError, PermissionError, ValueError):
+                    continue
+        except Exception:
+            self.logger.debug("Error snapshotting initial folder state", exc_info=True)
+        return states
+
     async def start(self) -> None:
         """Start watching folder for changes."""
         if self.is_watching:
@@ -119,6 +140,7 @@ class FolderWatcher:
         self.is_watching = True
         self._loop = asyncio.get_running_loop()
         self.last_check_time = time.time()
+        self.last_file_states = await to_thread_compat(self._snapshot_file_states)
 
         # Start watchdog observer if available
         if self.use_watchdog:
@@ -276,8 +298,11 @@ class FolderWatcher:
             for file_path in self.folder_path.rglob("*"):
                 if file_path.is_file():
                     try:
+                        rel_obj = file_path.relative_to(self.folder_path)
+                        if rel_obj.parts and rel_obj.parts[0] in {".git", ".xet"}:
+                            continue
                         mtime = file_path.stat().st_mtime
-                        relative_path = str(file_path.relative_to(self.folder_path))
+                        relative_path = str(rel_obj)
                         current_file_states[relative_path] = mtime
 
                         # Check if file is new or modified

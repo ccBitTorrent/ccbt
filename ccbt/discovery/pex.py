@@ -257,6 +257,8 @@ class AsyncPexManager:
             with contextlib.suppress(Exception):
                 decoded = pex_exchange.decode_bep11_payload(added_peers)
                 added_count = len(decoded[0]) + len(decoded[1])
+                onion_added, _ = pex_exchange.decode_bep11_onion_peers(added_peers)
+                added_count += len(onion_added)
             if added_count == 0:
                 added_count = len(added_peers) // 6
             self.logger.info(
@@ -290,6 +292,8 @@ class AsyncPexManager:
             with contextlib.suppress(Exception):
                 decoded = pex_exchange.decode_bep11_payload(dropped_peers)
                 dropped_count = len(decoded[2]) + len(decoded[3])
+                _, onion_dropped = pex_exchange.decode_bep11_onion_peers(dropped_peers)
+                dropped_count += len(onion_dropped)
             if dropped_count == 0:
                 dropped_count = len(dropped_peers) // 6
         if dropped_peers:
@@ -370,6 +374,18 @@ class AsyncPexManager:
             # Remove target peer from current connected set
             if target_ip and target_port:
                 current_connected.discard((target_ip, target_port))
+
+            # Enforce cross-network PEX isolation: never advertise clearnet IPs to .onion peers
+            # and never advertise .onion endpoints to clearnet peers.
+            from ccbt.utils.onion import is_onion_host
+
+            if target_ip is not None:
+                target_is_onion = is_onion_host(target_ip)
+                current_connected = {
+                    (ip, port)
+                    for ip, port in current_connected
+                    if is_onion_host(ip) == target_is_onion
+                }
 
             # Get previous connected peers for this session
             previous_connected = self.previous_connected_peers[peer_key]

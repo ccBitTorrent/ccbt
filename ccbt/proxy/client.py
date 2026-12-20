@@ -161,6 +161,7 @@ class ProxyClient:
                 port=proxy_port,
                 username=proxy_username,
                 password=proxy_password,
+                rdns=True,
             )
 
         # HTTP proxy (default)
@@ -385,6 +386,43 @@ class ProxyClient:
 
         """
         return self.stats
+
+    async def open_stream(
+        self,
+        target_host: str,
+        target_port: int,
+        *,
+        config: Any = None,
+        purpose: str = "peer",
+        isolation_key: Optional[str] = None,
+        ssl_context: Any = None,
+        server_hostname: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a proxied TCP/TLS stream via SOCKS5h, SOCKS4, or HTTP CONNECT."""
+        from ccbt.proxy.tor_dialer import open_proxied_stream
+
+        self.stats.connections_total += 1
+        try:
+            reader, writer = await open_proxied_stream(
+                target_host,
+                target_port,
+                config=config,
+                purpose=purpose,
+                isolation_key=isolation_key,
+                ssl_context=ssl_context,
+                server_hostname=server_hostname,
+                timeout=timeout if timeout is not None else self.default_timeout,
+            )
+            self.stats.connections_successful += 1
+            return reader, writer
+        except ProxyTimeoutError:
+            self.stats.timeouts += 1
+            self.stats.connections_failed += 1
+            raise
+        except Exception:
+            self.stats.connections_failed += 1
+            raise
 
     async def connect_via_chain(
         self,

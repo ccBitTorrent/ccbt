@@ -12,9 +12,12 @@ Xorb identity is the aggregated Merkle root over (chunk_hash, size).
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from ccbt.storage.xet_hashing import XetHasher
+
+if TYPE_CHECKING:
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 try:
     import lz4.frame
@@ -98,25 +101,31 @@ def _decompress_chunk(
 
 
 def encode_chunk_header(
-    compressed_size: int, compression: int, uncompressed_size: int
+    compressed_size: int,
+    compression: int,
+    uncompressed_size: int,
+    *,
+    version: int = 0,
 ) -> bytes:
     """Public function."""
     return (
-        bytes([0])
+        bytes([version & 0xFF])
         + compressed_size.to_bytes(3, "little")
         + bytes([compression])
         + uncompressed_size.to_bytes(3, "little")
     )
 
 
-def decode_chunk_header(data: bytes, offset: int) -> tuple[int, int, int]:
+def decode_chunk_header(
+    data: bytes, offset: int, *, expected_version: int = 0
+) -> tuple[int, int, int]:
     """Public function."""
     if len(data) < offset + CHUNK_HEADER_SIZE:
         msg = "xorb data too short for chunk header"
         raise ValueError(msg)
     version = data[offset]
-    if version != 0:
-        msg = f"unsupported xorb chunk version: {version}"
+    if version != expected_version:
+        msg = f"unsupported xorb chunk version: {version} (expected {expected_version})"
         raise ValueError(msg)
     compressed_size = int.from_bytes(data[offset + 1 : offset + 4], "little")
     compression = data[offset + 4]
@@ -145,25 +154,38 @@ class Xorb:
         self.total_size += len(chunk_data)
         return True
 
-    def serialize(self, compress: bool = False) -> bytes:
+    def serialize(
+        self,
+        compress: bool = False,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> bytes:
         """Public method."""
+        ver = magic_profile.xorb_chunk_version if magic_profile is not None else 0
         out = bytearray()
         for _hash, data in self.chunks:
             if compress:
                 payload, compression = _compress_chunk(data)
             else:
                 payload, compression = data, COMPRESSION_NONE
-            out += encode_chunk_header(len(payload), compression, len(data))
+            out += encode_chunk_header(
+                len(payload), compression, len(data), version=ver
+            )
             out += payload
         return bytes(out)
 
     @staticmethod
-    def chunk_byte_ranges(data: bytes) -> list[tuple[int, int]]:
+    def chunk_byte_ranges(
+        data: bytes, *, magic_profile: Optional[XetMagicProfile] = None
+    ) -> list[tuple[int, int]]:
         """Return [start, end) serialized byte ranges per chunk index."""
+        ver = magic_profile.xorb_chunk_version if magic_profile is not None else 0
         ranges: list[tuple[int, int]] = []
         offset = 0
         while offset < len(data):
-            compressed_size, _c, _u = decode_chunk_header(data, offset)
+            compressed_size, _c, _u = decode_chunk_header(
+                data, offset, expected_version=ver
+            )
             end = offset + CHUNK_HEADER_SIZE + compressed_size
             if end > len(data):
                 msg = "xorb chunk payload truncated"
@@ -173,15 +195,21 @@ class Xorb:
         return ranges
 
     @staticmethod
-    def read_chunk(data: bytes, index: int) -> bytes:
+    def read_chunk(
+        data: bytes,
+        index: int,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> bytes:
         """Public method."""
-        ranges = Xorb.chunk_byte_ranges(data)
+        ver = magic_profile.xorb_chunk_version if magic_profile is not None else 0
+        ranges = Xorb.chunk_byte_ranges(data, magic_profile=magic_profile)
         if index < 0 or index >= len(ranges):
             msg = f"xorb chunk index out of range: {index}"
             raise ValueError(msg)
         start, _end = ranges[index]
         compressed_size, compression, uncompressed_size = decode_chunk_header(
-            data, start
+            data, start, expected_version=ver
         )
         payload = data[
             start + CHUNK_HEADER_SIZE : start + CHUNK_HEADER_SIZE + compressed_size
@@ -189,18 +217,30 @@ class Xorb:
         return _decompress_chunk(payload, compression, uncompressed_size)
 
     @staticmethod
-    def read_chunk_range(data: bytes, start_index: int, end_index: int) -> bytes:
+    def read_chunk_range(
+        data: bytes,
+        start_index: int,
+        end_index: int,
+        *,
+        magic_profile: Optional[XetMagicProfile] = None,
+    ) -> bytes:
         """Public method."""
-        return b"".join(Xorb.read_chunk(data, i) for i in range(start_index, end_index))
+        return b"".join(
+            Xorb.read_chunk(data, i, magic_profile=magic_profile)
+            for i in range(start_index, end_index)
+        )
 
     @staticmethod
-    def deserialize(data: bytes) -> Xorb:
+    def deserialize(
+        data: bytes, *, magic_profile: Optional[XetMagicProfile] = None
+    ) -> Xorb:
         """Public method."""
+        ver = magic_profile.xorb_chunk_version if magic_profile is not None else 0
         xorb = Xorb()
         offset = 0
         while offset < len(data):
             compressed_size, compression, uncompressed_size = decode_chunk_header(
-                data, offset
+                data, offset, expected_version=ver
             )
             offset += CHUNK_HEADER_SIZE
             if len(data) < offset + compressed_size:
@@ -209,7 +249,10 @@ class Xorb:
             payload = data[offset : offset + compressed_size]
             offset += compressed_size
             chunk_data = _decompress_chunk(payload, compression, uncompressed_size)
-            xorb.add_chunk(XetHasher.compute_chunk_hash(chunk_data), chunk_data)
+            xorb.add_chunk(
+                XetHasher.compute_chunk_hash(chunk_data, magic_profile=magic_profile),
+                chunk_data,
+            )
         return xorb
 
     def get_chunk_by_hash(self, chunk_hash: bytes) -> Optional[bytes]:
@@ -236,9 +279,14 @@ class Xorb:
         self.chunks.clear()
         self.total_size = 0
 
-    def get_xorb_hash(self) -> bytes:
+    def get_xorb_hash(
+        self, *, magic_profile: Optional[XetMagicProfile] = None
+    ) -> bytes:
         """Public method."""
-        return XetHasher.compute_xorb_hash([(h, len(data)) for h, data in self.chunks])
+        return XetHasher.compute_xorb_hash(
+            [(h, len(data)) for h, data in self.chunks],
+            magic_profile=magic_profile,
+        )
 
     def get_compressed_size(self, compress: bool = True) -> int:
         """Public method."""

@@ -56,7 +56,7 @@ uv run python tests/performance/bench_encryption.py --quick --json-out <path>
 
 CI stores each run in ephemeral files, compares against the base branch via `dev/scripts/compare_benchmark_json.py`, then writes the committed docs listed above.
 
-See the [Benchmark Assessment](BENCHMARK_ASSESSMENT.md) for what each benchmark measures and current gaps.
+See the [Latest Comparison](generated/comparison_latest.md) and [Trend Charts](generated/trend_charts.md) for tracked benchmark metrics and baselines.
 
 ## Performance Targets
 

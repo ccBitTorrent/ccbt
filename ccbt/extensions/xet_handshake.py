@@ -19,6 +19,7 @@ from ccbt.storage.xet_hashing import XetHasher
 
 if TYPE_CHECKING:
     from ccbt.security.xet_allowlist import XetAllowlist
+    from ccbt.storage.xet_magic import XetMagicProfile
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ class XetHandshakeExtension:
         require_signed_metadata: bool = True,
         metadata_version: Optional[str] = None,
         metadata_root: Optional[str] = None,
+        magic_profile: Optional[XetMagicProfile] = None,
+        reject_magic_mismatch: bool = True,
     ) -> None:
         """Initialize XET handshake extension.
 
@@ -56,6 +59,8 @@ class XetHandshakeExtension:
             require_signed_metadata: Whether metadata messages must be signed
             metadata_version: Optional metadata version for identity payload
             metadata_root: Optional metadata root (e.g. tree hash) for identity payload
+            magic_profile: Optional XET magic profile for zero-knowledge proof check
+            reject_magic_mismatch: Reject peers whose magic profile/proof mismatches
 
         """
         self.allowlist_hash = allowlist_hash
@@ -70,6 +75,8 @@ class XetHandshakeExtension:
         self.require_signed_metadata = require_signed_metadata
         self.metadata_version = metadata_version
         self.metadata_root = metadata_root
+        self.magic_profile = magic_profile
+        self.reject_magic_mismatch = reject_magic_mismatch
         self.logger = logging.getLogger(__name__)
 
         # Track peer handshake data
@@ -163,6 +170,19 @@ class XetHandshakeExtension:
         # Add git ref if available
         if self.git_ref:
             handshake_data["xet_folder_sync"]["git_ref"] = self.git_ref
+
+        # Advertise non-secret magic profile id + zero-knowledge proof if custom magic active
+        magic_nonce = secrets.token_bytes(16)
+        if self.magic_profile is not None and not self.magic_profile.is_hf_compatible:
+            handshake_data["xet_folder_sync"]["magic_profile_id"] = (
+                self.magic_profile.profile_id
+            )
+            handshake_data["xet_folder_sync"]["magic_nonce"] = magic_nonce.hex()
+            proof = self.magic_profile.compute_handshake_proof(
+                magic_nonce, workspace_id=self.workspace_id
+            )
+            if proof is not None:
+                handshake_data["xet_folder_sync"]["magic_proof"] = proof
 
         # Add Ed25519 public key if key manager available
         if self.key_manager:
@@ -278,6 +298,49 @@ class XetHandshakeExtension:
                 handshake_info["ed25519_signature"] = bytes.fromhex(signature_hex)
             except ValueError:
                 self.logger.warning("Invalid identity signature from peer %s", peer_id)
+
+        # Verify custom magic profile & zero-knowledge proof when configured
+        peer_magic_id = xet_data.get("magic_profile_id", "hf")
+        handshake_info["magic_profile_id"] = peer_magic_id
+        if self.magic_profile is not None and not self.magic_profile.is_hf_compatible:
+            peer_magic_nonce_hex = xet_data.get("magic_nonce")
+            peer_magic_proof = xet_data.get("magic_proof")
+            valid_magic = False
+            if (
+                peer_magic_id == self.magic_profile.profile_id
+                and isinstance(peer_magic_nonce_hex, str)
+                and isinstance(peer_magic_proof, str)
+            ):
+                try:
+                    peer_m_nonce = bytes.fromhex(peer_magic_nonce_hex)
+                    valid_magic = self.magic_profile.verify_handshake_proof(
+                        peer_magic_proof,
+                        peer_m_nonce,
+                        workspace_id=handshake_info.get("workspace_id")
+                        or self.workspace_id,
+                    )
+                except ValueError:
+                    valid_magic = False
+            handshake_info["magic_verified"] = valid_magic
+            if not valid_magic and self.reject_magic_mismatch:
+                self.logger.warning(
+                    "Rejecting peer %s: XET custom magic mismatch (expected %s, got %s)",
+                    peer_id,
+                    self.magic_profile.profile_id,
+                    peer_magic_id,
+                )
+                return None
+        elif (
+            peer_magic_id != "hf"
+            and self.reject_magic_mismatch
+            and (self.magic_profile is None or self.magic_profile.is_hf_compatible)
+        ):
+            self.logger.warning(
+                "Rejecting peer %s: peer requires custom magic %s while local uses hf_default",
+                peer_id,
+                peer_magic_id,
+            )
+            return None
 
         # Store peer handshake data
         self.peer_handshakes[peer_id] = handshake_info

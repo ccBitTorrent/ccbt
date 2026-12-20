@@ -8,6 +8,7 @@ dev/xet-conformance.lock.json).
 from __future__ import annotations
 
 import pytest
+import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -137,7 +138,10 @@ class StubCas:
                     "url": f"{base}/xorbs/default/{hash_to_hex(t.xorb_hash)}",
                     "ranges": [
                         {
-                            "chunks": {"start": t.chunk_index_start, "end": t.chunk_index_end},
+                            "chunks": {
+                                "start": t.chunk_index_start,
+                                "end": t.chunk_index_end,
+                            },
                             "bytes": {"start": sel[0][0], "end": sel[-1][1] - 1},
                         }
                     ],
@@ -200,7 +204,8 @@ class StubCas:
             start_s, end_s = rng[6:].split("-")
             start, end = int(start_s), int(end_s)
             return web.Response(
-                body=raw[start : end + 1], status=206,
+                body=raw[start : end + 1],
+                status=206,
                 headers={"Content-Range": f"bytes {start}-{end}/{len(raw)}"},
             )
         return web.Response(body=raw)
@@ -229,7 +234,7 @@ def _build_file(blob: bytes) -> tuple[Xorb, XetShard, FileInfo]:
     return xorb, shard, info
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture()
 async def stub():
     cas = StubCas()
     client = TestClient(TestServer(cas.app()))
@@ -239,9 +244,12 @@ async def stub():
 
 
 def _client_for(test_client: TestClient, token: str = "good-token") -> CasHttpClient:
-    return CasHttpClient(str(test_client.make_url("/")).rstrip("/"), token_provider=token)
+    return CasHttpClient(
+        str(test_client.make_url("/")).rstrip("/"), token_provider=token
+    )
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_contract_fixtures(stub) -> None:
     cas, tc = stub
     blob = bytes(range(256)) * 1500
@@ -254,7 +262,9 @@ async def test_interop_cas_contract_fixtures(stub) -> None:
         # Shard upload via v2 NDJSON
         assert await client.upload_shard(shard) == 1
         # Global dedup query finds first chunk; unknown chunk 404 -> False
-        assert await client.chunk_exists_remote(info.terms and shard.xorbs[0].chunks[0].chunk_hash)
+        assert await client.chunk_exists_remote(
+            info.terms and shard.xorbs[0].chunks[0].chunk_hash
+        )
         unknown = XetHasher.compute_chunk_hash(b"never uploaded")
         assert await client.chunk_exists_remote(unknown) is False
         # Reconstruction + verified download
@@ -266,14 +276,19 @@ async def test_interop_cas_contract_fixtures(stub) -> None:
         assert info.file_hash in batch
         # Missing file -> 404
         with pytest.raises(CasNotFound):
-            await client.get_reconstruction(XetHasher.compute_file_hash([(bytes(32), 1)]))
+            await client.get_reconstruction(
+                XetHasher.compute_file_hash([(bytes(32), 1)])
+            )
         # Range past EOF -> 416
         with pytest.raises(CasRangeError):
-            await client.get_reconstruction(info.file_hash, byte_range=(10**9, 10**9 + 10))
+            await client.get_reconstruction(
+                info.file_hash, byte_range=(10**9, 10**9 + 10)
+            )
     finally:
         await client.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_shard_v1_fallback(stub) -> None:
     cas, tc = stub
     cas.fail_v2_shards = True
@@ -286,6 +301,7 @@ async def test_interop_cas_shard_v1_fallback(stub) -> None:
         await client.close()
 
 
+@pytest.mark.asyncio
 async def test_interop_cas_auth_refresh(stub) -> None:
     cas, tc = stub
     _xorb, shard, info = _build_file(b"auth refresh" * 400)
@@ -295,7 +311,9 @@ async def test_interop_cas_auth_refresh(stub) -> None:
         calls["n"] += 1
         return "bad-token" if calls["n"] == 1 else "good-token"
 
-    client = CasHttpClient(str(tc.make_url("/")).rstrip("/"), token_provider=flaky_token)
+    client = CasHttpClient(
+        str(tc.make_url("/")).rstrip("/"), token_provider=flaky_token
+    )
     try:
         assert await client.upload_shard(shard) == 1
         assert calls["n"] >= 2  # refreshed after 401

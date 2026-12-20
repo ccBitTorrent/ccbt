@@ -387,8 +387,8 @@ class GlobalTorrentsScreen(Container):  # type: ignore[misc]
                     torrent.get("status", "unknown"),
                     down_str,
                     up_str,
-                    str(torrent.get("connected_peers", 0)),
-                    str(torrent.get("active_peers", 0)),
+                    str(torrent.get("peers_connected", torrent.get("connected_peers", 0))),
+                    str(torrent.get("seeds_connected", torrent.get("active_peers", 0))),
                     key=str(info_hash),
                 )
             with contextlib.suppress(Exception):
@@ -983,8 +983,8 @@ class FilteredTorrentsScreen(Container):  # type: ignore[misc]
                     torrent.get("status", "unknown"),
                     down_str,
                     up_str,
-                    str(torrent.get("connected_peers", 0)),
-                    str(torrent.get("active_peers", 0)),
+                    str(torrent.get("peers_connected", torrent.get("connected_peers", 0))),
+                    str(torrent.get("seeds_connected", torrent.get("active_peers", 0))),
                     key=info_hash,
                 )
 
@@ -1026,8 +1026,8 @@ class TorrentsTabContent(Container):  # type: ignore[misc]
     }
     
     #torrents-sub-tabs {
-        height: auto;
-        min-height: 3;
+        height: 3;
+        max-height: 3;
     }
     
     #torrents-sub-content {
@@ -1099,9 +1099,20 @@ class TorrentsTabContent(Container):  # type: ignore[misc]
                 self._content_area.display = True  # type: ignore[attr-defined]
 
             def initialize_sub_tabs() -> None:
-                if self._sub_tabs:
-                    self._sub_tabs.active = "sub-tab-global"  # type: ignore[attr-defined]
-                self._load_sub_tab_content("sub-tab-global")
+                if (
+                    not getattr(self, "is_mounted", True)
+                    or not self._sub_tabs
+                    or not getattr(self._sub_tabs, "is_mounted", True)
+                ):
+                    return
+                try:
+                    if list(self._sub_tabs.query("#tabs-list > #sub-tab-global")):
+                        self._sub_tabs.active = "sub-tab-global"  # type: ignore[attr-defined]
+                except Exception as exc:
+                    logger.debug("Skipping deferred sub-tab activation: %s", exc)
+                    return
+                if getattr(self, "is_mounted", True):
+                    self._load_sub_tab_content("sub-tab-global")
 
             self.call_after_refresh(initialize_sub_tabs)  # type: ignore[attr-defined]
         except Exception as e:

@@ -67,7 +67,7 @@
     "CCBT_WRITE_BUFFER_KIB",
     "CCBT_WINDOWS_NETWORK_COMPAT_STRICT"
   ],
-  "env_example_count": 511,
+  "env_example_count": 559,
   "expected_model_sections": [
     "daemon",
     "dashboard",
@@ -76,6 +76,7 @@
     "ipfs",
     "limits",
     "media",
+    "messenger",
     "ml",
     "nat",
     "network",
@@ -87,12 +88,13 @@
     "queue",
     "security",
     "strategy",
+    "tor",
     "ui",
     "webtorrent",
     "xet_sync"
   ],
   "legacy_env_count": 66,
-  "mapped_env_count": 445,
+  "mapped_env_count": 493,
   "mapped_env_missing_tolerant_allowlist": [],
   "min_nested_discovery_paths": 480,
   "surface_cli_override_path_allowlist": [

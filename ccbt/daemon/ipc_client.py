@@ -1808,6 +1808,476 @@ class IPCClient:
             resp.raise_for_status()
             return await resp.json()
 
+    # IPFS Methods
+
+    async def _ipfs_request(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        json_body: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Send an authenticated IPC request to an ``/api/v1/ipfs/...`` endpoint."""
+        session = await self._ensure_session()
+        url = f"{self.base_url}{API_BASE_PATH}/ipfs/{subpath.lstrip('/')}"
+        async with session.request(
+            method,
+            url,
+            json=json_body,
+            params=params,
+            headers=self._get_headers(),
+        ) as resp:
+            if resp.status >= 400:
+                try:
+                    err_payload = await resp.json()
+                    err_msg = err_payload.get("error") or f"HTTP {resp.status}"
+                except Exception:
+                    err_msg = f"HTTP {resp.status}"
+                raise RuntimeError(err_msg)
+            return await resp.json()
+
+    async def get_ipfs_status(self) -> dict[str, Any]:
+        """Get comprehensive IPFS runtime status."""
+        return await self._ipfs_request("GET", "status")
+
+    async def enable_ipfs(self, probe_daemon: bool = True) -> dict[str, Any]:
+        """Enable IPFS protocol in daemon."""
+        return await self._ipfs_request(
+            "POST", "enable", json_body={"probe_daemon": probe_daemon}
+        )
+
+    async def disable_ipfs(self) -> dict[str, Any]:
+        """Disable IPFS protocol in daemon."""
+        return await self._ipfs_request("POST", "disable", json_body={})
+
+    async def ipfs_add(
+        self,
+        *,
+        path: Optional[str] = None,
+        text: Optional[str] = None,
+        data_hex: Optional[str] = None,
+        pin: bool = False,
+    ) -> dict[str, Any]:
+        """Add file, directory, or raw data to IPFS via daemon."""
+        return await self._ipfs_request(
+            "POST",
+            "add",
+            json_body={
+                "path": path,
+                "text": text,
+                "data_hex": data_hex,
+                "pin": pin,
+            },
+        )
+
+    async def ipfs_get(
+        self,
+        cid: str,
+        *,
+        output_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve IPFS content via daemon."""
+        return await self._ipfs_request(
+            "POST",
+            "get",
+            json_body={"cid": cid, "output_path": output_path},
+        )
+
+    async def ipfs_pin(self, cid: str) -> dict[str, Any]:
+        """Pin CID via daemon."""
+        return await self._ipfs_request("POST", "pin", json_body={"cid": cid})
+
+    async def ipfs_unpin(self, cid: str) -> dict[str, Any]:
+        """Unpin CID via daemon."""
+        return await self._ipfs_request("POST", "unpin", json_body={"cid": cid})
+
+    async def ipfs_list_content(self) -> dict[str, Any]:
+        """List IPFS content items via daemon."""
+        return await self._ipfs_request("GET", "content")
+
+    async def ipfs_get_stats(
+        self,
+        *,
+        cid: Optional[str] = None,
+        all_stats: bool = False,
+    ) -> dict[str, Any]:
+        """Get IPFS content stats via daemon."""
+        params: dict[str, str] = {"all": "true" if all_stats else "false"}
+        if cid:
+            params["cid"] = cid
+        return await self._ipfs_request("GET", "stats", params=params)
+
+    async def ipfs_list_peers(self) -> dict[str, Any]:
+        """List IPFS swarm peers via daemon."""
+        return await self._ipfs_request("GET", "peers")
+
+    async def ipfs_connect_peer(self, multiaddr: str) -> dict[str, Any]:
+        """Connect to IPFS peer multiaddr via daemon."""
+        return await self._ipfs_request(
+            "POST", "peers/connect", json_body={"multiaddr": multiaddr}
+        )
+
+    async def ipfs_disconnect_peer(self, peer_id: str) -> dict[str, Any]:
+        """Disconnect from IPFS peer via daemon."""
+        return await self._ipfs_request(
+            "POST", "peers/disconnect", json_body={"peer_id": peer_id}
+        )
+
+    async def ipfs_find_providers(self, cid: str) -> dict[str, Any]:
+        """Find IPFS DHT providers via daemon."""
+        return await self._ipfs_request("GET", "providers", params={"cid": cid})
+
+    async def ipfs_manage_gateway(
+        self, action: str, gateway_url: str
+    ) -> dict[str, Any]:
+        """Add or remove IPFS HTTP gateway URL via daemon."""
+        return await self._ipfs_request(
+            "POST",
+            "gateways",
+            json_body={"action": action, "gateway_url": gateway_url},
+        )
+
+    # XET Magic & P2P Messenger Methods
+
+    async def _subpath_request(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        json_body: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Perform an authenticated HTTP request under ``/api/v1/<subpath>``."""
+        await self._ensure_session()
+        if self.session is None:
+            msg = "IPC client session unavailable"
+            raise RuntimeError(msg)
+        url = f"{self.base_url}{API_BASE_PATH}/{subpath.lstrip('/')}"
+        async with self.session.request(
+            method,
+            url,
+            json=json_body,
+            params=params,
+            headers=self._get_headers(),
+        ) as resp:
+            if resp.status >= 400:
+                try:
+                    err_payload = await resp.json()
+                    err_msg = err_payload.get("error") or f"HTTP {resp.status}"
+                except Exception:
+                    err_msg = f"HTTP {resp.status}"
+                raise RuntimeError(err_msg)
+            return await resp.json()
+
+    async def xet_get_magic(self, workspace_id: Optional[str] = None) -> dict[str, Any]:
+        """Get XET magic profile from daemon."""
+        params = {"workspace_id": workspace_id} if workspace_id else None
+        return await self._subpath_request("GET", "xet/magic", params=params)
+
+    async def xet_set_magic(
+        self,
+        *,
+        mode: str = "hf_default",
+        custom_magic: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        reject_magic_mismatch: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Configure XET magic profile via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "xet/magic",
+            json_body={
+                "mode": mode,
+                "custom_magic": custom_magic,
+                "workspace_id": workspace_id,
+                "reject_magic_mismatch": reject_magic_mismatch,
+            },
+        )
+
+    async def msg_get_status(self) -> dict[str, Any]:
+        """Get P2P messenger status via daemon."""
+        return await self._subpath_request("GET", "msg/status")
+
+    async def msg_get_identity(self) -> dict[str, Any]:
+        """Get messenger identity via daemon."""
+        return await self._subpath_request("GET", "msg/identity")
+
+    async def msg_list_contacts(self) -> dict[str, Any]:
+        """List contacts via daemon."""
+        return await self._subpath_request("GET", "msg/contacts")
+
+    async def msg_add_contact(
+        self,
+        *,
+        public_key: str,
+        alias: str,
+        trusted: bool = True,
+        notes: str = "",
+        relay_hints: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Add contact via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/contacts",
+            json_body={
+                "public_key": public_key,
+                "alias": alias,
+                "trusted": trusted,
+                "notes": notes,
+                "relay_hints": relay_hints,
+            },
+        )
+
+    async def msg_remove_contact(self, public_key: str) -> dict[str, Any]:
+        """Remove contact via daemon."""
+        return await self._subpath_request("DELETE", f"msg/contacts/{public_key}")
+
+    async def msg_list_rooms(self) -> dict[str, Any]:
+        """List rooms via daemon."""
+        return await self._subpath_request("GET", "msg/rooms")
+
+    async def msg_create_room(
+        self,
+        *,
+        name: str,
+        members: Optional[list[str]] = None,
+        workspace_id: Optional[str] = None,
+        room_type: str = "group",
+        topic: str = "",
+        relay_urls: Optional[list[str]] = None,
+        onion_hub_url: Optional[str] = None,
+        host_onion_hub: bool = False,
+        info_hash_hex: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create room via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/rooms",
+            json_body={
+                "name": name,
+                "members": members,
+                "workspace_id": workspace_id,
+                "room_type": room_type,
+                "topic": topic,
+                "relay_urls": relay_urls,
+                "onion_hub_url": onion_hub_url,
+                "host_onion_hub": host_onion_hub,
+                "info_hash_hex": info_hash_hex,
+            },
+        )
+
+    async def msg_room_action(self, *, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch multiuser room lifecycle action via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/rooms/action",
+            json_body={"action": action, **params},
+        )
+
+    async def msg_message_action(self, *, action: str, **params: Any) -> dict[str, Any]:
+        """Dispatch rich message / presence action via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/messages/action",
+            json_body={"action": action, **params},
+        )
+
+    async def msg_send(
+        self,
+        *,
+        text: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send message via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/send",
+            json_body={
+                "text": text,
+                "recipient": recipient,
+                "room_id": room_id,
+                "reply_to": reply_to,
+            },
+        )
+
+    async def msg_send_attachment(
+        self,
+        *,
+        file_path: str,
+        caption: str = "",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        transport: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Send attachment via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/attachments/send",
+            json_body={
+                "file_path": file_path,
+                "caption": caption,
+                "recipient": recipient,
+                "room_id": room_id,
+                "transport": transport,
+            },
+        )
+
+    async def msg_fetch_attachment(
+        self, *, msg_id: str, output_path: str
+    ) -> dict[str, Any]:
+        """Fetch attachment via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/attachments/fetch",
+            json_body={"msg_id": msg_id, "output_path": output_path},
+        )
+
+    async def msg_share_workspace(
+        self,
+        *,
+        folder_path: str,
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+        sync_mode: str = "best_effort",
+        include_magic_seed: bool = True,
+    ) -> dict[str, Any]:
+        """Share workspace via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/workspaces/share",
+            json_body={
+                "folder_path": folder_path,
+                "recipient": recipient,
+                "room_id": room_id,
+                "sync_mode": sync_mode,
+                "include_magic_seed": include_magic_seed,
+            },
+        )
+
+    async def msg_accept_invite(self, *, msg_id: str) -> dict[str, Any]:
+        """Accept workspace invite via daemon."""
+        return await self._subpath_request(
+            "POST", "msg/workspaces/accept", json_body={"msg_id": msg_id}
+        )
+
+    async def msg_publish_file_update(
+        self,
+        *,
+        workspace_id: str,
+        folder_root: str,
+        relative_path: str,
+        change_type: str = "modified",
+        recipient: Optional[str] = None,
+        room_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Publish live file update via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/workspaces/file-update",
+            json_body={
+                "workspace_id": workspace_id,
+                "folder_root": folder_root,
+                "relative_path": relative_path,
+                "change_type": change_type,
+                "recipient": recipient,
+                "room_id": room_id,
+            },
+        )
+
+    async def msg_list_messages(
+        self, *, room_id: Optional[str] = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """List messages via daemon."""
+        params: dict[str, str] = {"limit": str(limit)}
+        if room_id:
+            params["room_id"] = room_id
+        return await self._subpath_request("GET", "msg/history", params=params)
+
+    async def msg_mark_read(self, *, room_id: str) -> dict[str, Any]:
+        """Mark room read via daemon."""
+        return await self._subpath_request(
+            "POST", "msg/mark-read", json_body={"room_id": room_id}
+        )
+
+    async def msg_sync_offline(self) -> dict[str, Any]:
+        """Sync offline/relays via daemon."""
+        return await self._subpath_request("POST", "msg/sync-offline", json_body={})
+
+    async def msg_get_relay_status(self) -> dict[str, Any]:
+        """Get relay status via daemon."""
+        return await self._subpath_request("GET", "msg/relay")
+
+    async def msg_configure_relay(
+        self,
+        *,
+        enable_secure_relay: Optional[bool] = None,
+        relay_urls: Optional[list[str]] = None,
+        auth_token: Optional[str] = None,
+        secure_relay_only: Optional[bool] = None,
+        trusted_relay_peers: Optional[list[str]] = None,
+        enable_dht_offline_inbox: Optional[bool] = None,
+        offline_store_backend: Optional[str] = None,
+        offline_ttl_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Configure relay via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "msg/relay",
+            json_body={
+                "enable_secure_relay": enable_secure_relay,
+                "relay_urls": relay_urls,
+                "auth_token": auth_token,
+                "secure_relay_only": secure_relay_only,
+                "trusted_relay_peers": trusted_relay_peers,
+                "enable_dht_offline_inbox": enable_dht_offline_inbox,
+                "offline_store_backend": offline_store_backend,
+                "offline_ttl_seconds": offline_ttl_seconds,
+            },
+        )
+
+    # Tor Hidden Services & Onion Routing Methods
+
+    async def tor_get_status(self) -> dict[str, Any]:
+        """Get Tor status via daemon."""
+        return await self._subpath_request("GET", "tor/status")
+
+    async def tor_configure(self, **kwargs: Any) -> dict[str, Any]:
+        """Configure Tor settings via daemon."""
+        return await self._subpath_request("POST", "tor/config", json_body=dict(kwargs))
+
+    async def tor_rotate_circuits(self, *, force: bool = False) -> dict[str, Any]:
+        """Rotate Tor circuits via daemon."""
+        return await self._subpath_request(
+            "POST", "tor/newnym", json_body={"force": force}
+        )
+
+    async def tor_add_onion_service(
+        self,
+        *,
+        local_port: int,
+        virtual_port: int = 6881,
+        purpose: str = "bittorrent",
+        private_key_blob: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Provision a Tor v3 Hidden Service via daemon."""
+        return await self._subpath_request(
+            "POST",
+            "tor/onion",
+            json_body={
+                "local_port": local_port,
+                "virtual_port": virtual_port,
+                "purpose": purpose,
+                "private_key_blob": private_key_blob,
+            },
+        )
+
+    async def tor_remove_onion_service(self, *, service_id: str) -> dict[str, Any]:
+        """Remove a Tor v3 Hidden Service via daemon."""
+        return await self._subpath_request("DELETE", f"tor/onion/{service_id}")
+
     # Security Methods
 
     async def get_blacklist(self) -> BlacklistResponse:

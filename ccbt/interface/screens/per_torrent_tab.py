@@ -62,15 +62,15 @@ class PerTorrentTabContent(Container):  # type: ignore[misc]
     }
     
     #torrent-selector {
-        height: auto;
-        min-height: 3;
+        height: 3;
+        max-height: 4;
         display: block;
-        margin: 1;
+        margin: 0 1;
     }
     
     #per-torrent-sub-tabs {
-        height: auto;
-        min-height: 3;
+        height: 3;
+        max-height: 3;
     }
     
     #per-torrent-sub-content {

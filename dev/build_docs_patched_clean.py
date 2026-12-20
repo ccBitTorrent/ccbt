@@ -369,7 +369,38 @@ if __name__ == '__main__':
     if subcommand == "build" and not rest and os.getenv("MKDOCS_STRICT", "").lower() == "true":
         rest = ["--strict"]
     sys.argv = ["mkdocs", subcommand, "-f", "dev/mkdocs.yml"] + rest
-    cli()
+
+    exit_code = 0
+    try:
+        cli()
+    except SystemExit as exc:
+        if exc.code is None:
+            exit_code = 0
+        elif isinstance(exc.code, int):
+            exit_code = exc.code
+        else:
+            print(exc.code, file=sys.stderr)
+            exit_code = 1
+
+    if exit_code != 0:
+        sys.exit(exit_code)
+
+    # Read the Docs v2 build.commands requires HTML artifacts in $READTHEDOCS_OUTPUT/html/
+    rtd_output = os.getenv("READTHEDOCS_OUTPUT", "").strip()
+    if subcommand == "build" and rtd_output:
+        import shutil
+
+        site_dir = Path("site")
+        html_out = Path(rtd_output) / "html"
+        html_out.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(site_dir, html_out, dirs_exist_ok=True)
+        index_file = html_out / "index.html"
+        if not index_file.is_file():
+            print(f"ERROR: Read the Docs HTML index missing at {index_file}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Copied built documentation from {site_dir} to {html_out}")
+
+    sys.exit(0)
 
 
 

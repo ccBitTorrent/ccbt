@@ -17,6 +17,13 @@ from typing import Any, Optional, Union
 
 from ccbt.models import PeerInfo
 from ccbt.utils.events import Event, EventType, emit_event
+from ccbt.utils.onion import (
+    COMPACT_ONION_PEER_SIZE,
+    decode_compact_onion_peer,
+    encode_compact_onion_peer,
+    is_onion_host,
+    is_valid_v3_onion,
+)
 
 
 class PEXMessageType(IntEnum):
@@ -120,13 +127,20 @@ class PeerExchange:
         except OSError:
             return False
 
+    @staticmethod
+    def _is_onion_peer(ip: str) -> bool:
+        """Check whether peer host is a ``.onion`` address."""
+        return is_onion_host(ip)
+
     def encode_peers_list(self, peers: list[PEXPeer], is_ipv6: bool = False) -> bytes:
-        """Encode list of peers in compact format."""
+        """Encode list of IPv4/IPv6 peers in compact format (skipping ``.onion`` hosts)."""
         if not peers:
             return b""
 
         peer_data = b""
         for peer in peers:
+            if self._is_onion_peer(peer.ip):
+                continue
             if self._is_ipv6_peer(peer.ip) != is_ipv6:
                 continue
             peer_data += self.encode_compact_peer(peer)
@@ -134,14 +148,60 @@ class PeerExchange:
         return peer_data
 
     def encode_peer_flags(self, peers: list[PEXPeer], is_ipv6: bool = False) -> bytes:
-        """Encode peer flags in compact flag bytes."""
+        """Encode peer flags in compact flag bytes (skipping ``.onion`` hosts)."""
         if not peers:
             return b""
         return bytes(
             peer.flags & 0xFF
             for peer in peers
-            if self._is_ipv6_peer(peer.ip) == is_ipv6
+            if not self._is_onion_peer(peer.ip)
+            and self._is_ipv6_peer(peer.ip) == is_ipv6
         )
+
+    def encode_onion_peers_list(self, peers: list[PEXPeer]) -> bytes:
+        """Encode Tor v3 ``.onion`` peers in 34-byte compact format ``[32B pubkey][2B port]``."""
+        if not peers:
+            return b""
+        out = bytearray()
+        for peer in peers:
+            if is_valid_v3_onion(peer.ip) and 1 <= peer.port <= 65535:
+                out.extend(encode_compact_onion_peer(peer.ip, peer.port))
+        return bytes(out)
+
+    def encode_onion_peer_flags(self, peers: list[PEXPeer]) -> bytes:
+        """Encode flag bytes corresponding to valid Tor v3 ``.onion`` peers."""
+        if not peers:
+            return b""
+        return bytes(
+            peer.flags & 0xFF
+            for peer in peers
+            if is_valid_v3_onion(peer.ip) and 1 <= peer.port <= 65535
+        )
+
+    def decode_onion_peers_list(
+        self, data: bytes, flags: Optional[bytes] = None
+    ) -> list[PEXPeer]:
+        """Decode compact 34-byte Tor v3 ``.onion`` peers from ``added.onion`` / ``dropped.onion``."""
+        peers: list[PEXPeer] = []
+        if not data:
+            return peers
+        peer_flags = flags or b""
+        for idx, offset in enumerate(range(0, len(data), COMPACT_ONION_PEER_SIZE)):
+            if offset + COMPACT_ONION_PEER_SIZE <= len(data):
+                try:
+                    onion_host, port = decode_compact_onion_peer(
+                        data[offset : offset + COMPACT_ONION_PEER_SIZE]
+                    )
+                    peers.append(
+                        PEXPeer(
+                            ip=onion_host,
+                            port=port,
+                            flags=peer_flags[idx] if idx < len(peer_flags) else 0,
+                        )
+                    )
+                except ValueError:
+                    continue
+        return peers
 
     def decode_peers_list(
         self, data: bytes, is_ipv6: bool = False, flags: Optional[bytes] = None
@@ -184,18 +244,26 @@ class PeerExchange:
 
         added_v4: list[PEXPeer] = []
         added_v6: list[PEXPeer] = []
+        added_onion: list[PEXPeer] = []
         if added_peers:
             for peer in added_peers:
-                if self._is_ipv6_peer(peer.ip):
+                if self._is_onion_peer(peer.ip):
+                    if is_valid_v3_onion(peer.ip):
+                        added_onion.append(peer)
+                elif self._is_ipv6_peer(peer.ip):
                     added_v6.append(peer)
                 else:
                     added_v4.append(peer)
 
         dropped_v4: list[PEXPeer] = []
         dropped_v6: list[PEXPeer] = []
+        dropped_onion: list[PEXPeer] = []
         if dropped_peers:
             for peer in dropped_peers:
-                if self._is_ipv6_peer(peer.ip):
+                if self._is_onion_peer(peer.ip):
+                    if is_valid_v3_onion(peer.ip):
+                        dropped_onion.append(peer)
+                elif self._is_ipv6_peer(peer.ip):
                     dropped_v6.append(peer)
                 else:
                     dropped_v4.append(peer)
@@ -206,12 +274,18 @@ class PeerExchange:
         if added_v6:
             payload[b"added6"] = self.encode_peers_list(added_v6, is_ipv6=True)
             payload[b"added6.f"] = self.encode_peer_flags(added_v6, is_ipv6=True)
+        if added_onion:
+            payload[b"added.onion"] = self.encode_onion_peers_list(added_onion)
+            payload[b"added.onion.f"] = self.encode_onion_peer_flags(added_onion)
         if dropped_v4:
             payload[b"dropped"] = self.encode_peers_list(dropped_v4, is_ipv6=False)
             payload[b"dropped.f"] = self.encode_peer_flags(dropped_v4, is_ipv6=False)
         if dropped_v6:
             payload[b"dropped6"] = self.encode_peers_list(dropped_v6, is_ipv6=True)
             payload[b"dropped6.f"] = self.encode_peer_flags(dropped_v6, is_ipv6=True)
+        if dropped_onion:
+            payload[b"dropped.onion"] = self.encode_onion_peers_list(dropped_onion)
+            payload[b"dropped.onion.f"] = self.encode_onion_peer_flags(dropped_onion)
 
         if not payload:
             return b""
@@ -274,6 +348,27 @@ class PeerExchange:
             flags=self._extract_bep11_bytes(decoded, b"dropped6.f"),
         )
         return added_peers, added_v6, dropped_peers, dropped_v6
+
+    def decode_bep11_onion_peers(
+        self, payload: bytes
+    ) -> tuple[list[PEXPeer], list[PEXPeer]]:
+        """Decode ``added.onion`` and ``dropped.onion`` lists from a BEP11 payload."""
+        if not payload:
+            return [], []
+        from ccbt.core.bencode import BencodeDecoder
+
+        decoded = BencodeDecoder(payload).decode()
+        if not isinstance(decoded, dict):
+            return [], []
+        added_onion = self.decode_onion_peers_list(
+            self._extract_bep11_bytes(decoded, b"added.onion"),
+            flags=self._extract_bep11_bytes(decoded, b"added.onion.f"),
+        )
+        dropped_onion = self.decode_onion_peers_list(
+            self._extract_bep11_bytes(decoded, b"dropped.onion"),
+            flags=self._extract_bep11_bytes(decoded, b"dropped.onion.f"),
+        )
+        return added_onion, dropped_onion
 
     def encode_added_peers(self, peers: list[PEXPeer], is_ipv6: bool = False) -> bytes:
         """Encode added peers message."""
