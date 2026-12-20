@@ -3,6 +3,15 @@
 name: Build Documentation
 
 on:
+  push:
+    branches: [dev, main]
+    paths:
+      - 'docs/**'
+      - 'dev/mkdocs.yml'
+      - 'dev/.readthedocs.yaml'
+      - 'dev/requirements-rtd.txt'
+      - 'dev/build_docs_patched_clean.py'
+      - '.github/workflows/build-documentation.yml'
   pull_request:
     branches: [main]
     paths:
@@ -12,6 +21,12 @@ on:
       - 'dev/requirements-rtd.txt'
       - 'ccbt/**'
   workflow_dispatch:
+    inputs:
+      rtd_version:
+        description: 'Read the Docs version slug to trigger (e.g. latest)'
+        required: false
+        default: 'latest'
+        type: string
 
 concurrency:
   group: docs-build-${{ github.ref }}
@@ -23,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     # Allow long wait while Test matrix finishes (up to ~2h in the wait script).
     timeout-minutes: 150
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request'
     permissions:
       contents: read
       actions: read
@@ -46,8 +61,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: approval-required
     if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && needs.check-validation.result == 'success')
+      always() && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.check-validation.result == 'success')
+      )
     permissions:
       contents: read
       actions: read
@@ -223,35 +240,51 @@ jobs:
           name: documentation
           path: site/
           retention-days: 7
-      
-      - name: Trigger Read the Docs build
-        if: env.RTD_API_TOKEN != ''
-        env:
-          RTD_API_TOKEN: ${{ secrets.RTD_API_TOKEN }}
-          RTD_PROJECT_SLUG: ${{ secrets.RTD_PROJECT_SLUG || 'ccbittorrent' }}
-          BRANCH_NAME: ${{ github.ref_name }}
+
+  trigger-readthedocs:
+    name: trigger-readthedocs
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    env:
+      RTD_API_TOKEN: ${{ secrets.RTD_API_TOKEN }}
+      RTD_PROJECT_SLUG: ${{ secrets.RTD_PROJECT_SLUG }}
+    steps:
+      - name: Trigger Read the Docs build via API v3
         run: |
-          echo "Triggering Read the Docs build for branch: $BRANCH_NAME"
-          curl -X POST \
-            -H "Authorization: Token $RTD_API_TOKEN" \
+          SLUG="${RTD_PROJECT_SLUG:-ccbittorrent}"
+          if [ -z "$RTD_API_TOKEN" ]; then
+            echo "::error::RTD_API_TOKEN secret is empty or not configured."
+            exit 1
+          fi
+
+          if [ -n "${{ inputs.rtd_version }}" ]; then
+            RTD_VERSION="${{ inputs.rtd_version }}"
+          elif [ "${{ github.ref_name }}" = "dev" ]; then
+            # Read the Docs maps 'latest' -> branch 'dev'
+            RTD_VERSION="latest"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            RTD_VERSION="latest"
+          else
+            RTD_VERSION="${{ github.ref_name }}"
+          fi
+
+          echo "Triggering Read the Docs build for project='${SLUG}', version='${RTD_VERSION}' (branch='${{ github.ref_name }}')..."
+          HTTP_CODE=$(curl -sS -o /tmp/rtd_resp.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Token ${RTD_API_TOKEN}" \
             -H "Content-Type: application/json" \
-            "https://readthedocs.org/api/v3/projects/$RTD_PROJECT_SLUG/versions/$BRANCH_NAME/builds/" \
-            -d "{}" || echo "⚠️  Failed to trigger Read the Docs build. This may be expected if the branch is not configured in Read the Docs."
-        continue-on-error: true
-      
-      - name: Read the Docs build info
-        if: env.RTD_API_TOKEN == ''
-        run: |
-          echo "ℹ️  Read the Docs API token not configured."
-          echo "   To enable automatic Read the Docs builds from any branch:"
-          echo "   1. Get your Read the Docs API token from https://readthedocs.org/accounts/token/"
-          echo "   2. Add it as a GitHub secret named RTD_API_TOKEN"
-          echo "   3. Optionally set RTD_PROJECT_SLUG secret (defaults to 'ccbittorrent')"
+            "https://readthedocs.org/api/v3/projects/${SLUG}/versions/${RTD_VERSION}/builds/" \
+            -d "{}")
+
+          echo "Read the Docs HTTP status: ${HTTP_CODE}"
+          cat /tmp/rtd_resp.json || true
           echo ""
-          echo "   Note: Read the Docs will only build branches configured in your project settings."
-          echo "   By default, only 'main' and 'dev' branches are built automatically."
-      
-      # Note: Documentation is automatically published to Read the Docs
-      # when changes are pushed to the repository for configured branches (main/dev by default).
-      # To build other branches, configure them in Read the Docs project settings or use the API trigger above.
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Failed to trigger Read the Docs build (HTTP ${HTTP_CODE})"
+            exit 1
+          fi
+          echo "✅ Read the Docs build triggered successfully!"
 
