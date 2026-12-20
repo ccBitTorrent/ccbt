@@ -6,6 +6,8 @@ Normative behaviour lives in
 [xet-native-spec.md](xet-native-spec.md). Codec migration is recorded in
 [xet/adr-001-one-codec.md](xet/adr-001-one-codec.md).
 
+![Bitonic — BEP XET Content-Defined Chunking & Deduplicated Workspaces](../assets/screenshots/tui/xet-workspace-tab.png)
+
 ## Overview
 
 BEP XET adds content-defined chunking (CDC), cross-torrent deduplication, and
@@ -22,6 +24,18 @@ same process.
 
 Legacy (`legacy-v1`) stores are import-only via `ccbt xet migrate-legacy`.
 
+## Configurable XET Magic & Private Swarm Isolation
+
+ccBitTorrent supports three XET magic profiles (`[xet_sync]` / `btbt xet magic`) so teams can either interoperate seamlessly with public Hugging Face / OpenXet repositories or isolate private workspaces and swarm chatrooms cryptographically:
+
+| Mode | Wire & Chunk Behaviour | Use Case |
+| :--- | :--- | :--- |
+| `hf_default` | Standard upstream `HFRepoMetaData` v2 shard headers, xorb format, and BLAKE3 domain keys | Full compatibility with Hugging Face Hub & public OpenXet CAS servers |
+| `custom_header` | Replaces the 32-byte shard magic tag and xorb version header while keeping standard Gearhash boundaries | Lightweight private swarm tagging that rejects unconfigured peers on handshake |
+| `custom_keyed` | Derives private keyed-BLAKE3 domain keys and a deterministically permuted Gearhash table from your secret | Full cryptographic chunk-ID, CAS-tag, and [Messenger swarm room](messenger.md) domain separation |
+
+![btbt xet magic CLI Output](../assets/screenshots/cli/cli-xet-magic-and-status.png)
+
 ## Native wire (BEP 10)
 
 Extension name `xet`. Chunk request/response carry a 32-bit `request_id`.
@@ -34,14 +48,16 @@ the native spec. Byte exchange is owned by `XetTransport`;
 Each mechanism is independently enableable. LPD, gossip, multicast, and
 controlled flooding default to **off** until a two-node proof exists for that
 mechanism. DHT chunk announce uses BEP 44 **mutable** items
-(`sha1(pubkey + salt)` with `salt = chunk_hash`).
+(`sha1(pubkey + salt)` with `salt = chunk_hash`). Under `tor_strict` or `tor_onion_only`, clearnet multicast/LPD/DHT discovery is automatically suppressed by `TorAnonymityGuard` (see [Tor & Onion Anonymity](tor-anonymity.md)).
 
-## Folder sync
+## Folder sync & Live Messenger Integration
 
 Modes: `best_effort`, `designated`, `broadcast`, `consensus`. Conflicts never
 silently overwrite: losers are preserved under `.xet/conflicts/`. Consensus
 requires real Raft RPCs over the XET extension or Byzantine Ed25519 votes with
 `n >= 3f+1`.
+
+Shared workspaces can also be pushed into 1:1 or multiuser E2EE rooms (`btbt msg share-folder`), emitting authenticated live chunk-sync events inside **Bitonic Messenger**.
 
 ## HF / OpenXet stack
 
@@ -58,21 +74,23 @@ ship while any claim is not `supported`.
 The generated matrix is [xet-support-matrix.md](xet-support-matrix.md)
 (`python dev/scripts/generate_xet_support_matrix.py`).
 
-
 ## Quick start
 
 ```bash
 # Enable XET in config (target size must be 65536)
-ccbt xet enable
-ccbt xet status
+uv run ccbt xet enable
+uv run ccbt xet status
+
+# Optional: isolate a private workspace with custom_keyed magic
+uv run btbt xet magic --mode custom_keyed --secret "my-private-swarm-secret"
 
 # Optional local CAS / Hub
-ccbt cas serve
-ccbt hub serve
+uv run ccbt cas serve
+uv run ccbt hub serve
 
 # Migrate a legacy workspace (leaves data untouched on failure)
-ccbt xet migrate-legacy /path/to/workspace
+uv run ccbt xet migrate-legacy /path/to/workspace
 ```
 
 See also: [getting-started.md](getting-started.md), [btbt-cli.md](btbt-cli.md),
-[configuration.md](configuration.md).
+[messenger.md](messenger.md), [configuration.md](configuration.md).

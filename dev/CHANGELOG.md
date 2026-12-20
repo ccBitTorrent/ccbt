@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### Exciting New Features 🎉
+
+- Ship Tor onion routing and v3 hidden services: SOCKS5h stream-isolated `TorDialer` (`tracker` / `swarm` / `messenger` / `cas` / `ipfs` isolation categories), `TorAnonymityGuard` fail-closed leak protection (blocks UDP trackers, DHT, LSD, NAT-PMP/UPnP, and raw IP dials in `strict_tor_only` mode), async `TorController` (`SAFECOOKIE` / `COOKIE` / `HASHEDPASSWORD` auth, ephemeral `ADD_ONION` v3 services, `SIGNAL NEWNYM` circuit rotation), `.onion` 34-byte compact PEX (`0x02`), and `btbt tor` CLI + executor/IPC support
+- Add multiuser E2EE chatrooms and self-hosted `.onion` room hubs: O(1) `SenderKeyRatchetState` symmetric KDF chains with Ed25519 per-message signatures, signed `RoomMembershipEvent` moderation (`owner` / `admin` / `member` roles, invites, kicks/bans, automatic sender-key rotation on member removal), blind relay store-and-forward via `derive_blind_room_tag`, `OnionRoomHub` over Tor v3 hidden services, `btbt msg room` CLI subcommands, and Bitonic Messenger **Rooms & Roster** + **Tor & Relay Settings** tabs
+- Extend `[proxy]` with `proxy_for_peers` across `AsyncPeerConnectionManager`, `PeerConnectionPool`, and `SSLPeerConnection` so outbound BitTorrent peer TCP/TLS streams route cleanly through SOCKS5/HTTP proxies alongside Tor
+
+### Documentation 📚
+
+- Overhaul the MkDocs Material documentation site across English and localized guides: replace legacy ASCII wireframes and sequence boxes with 25 high-DPI headless Bitonic TUI screenshots, Rich `btbt` CLI captures, and protocol architecture schematics (`dev/scripts/generate_doc_screenshots.py`), and add dedicated user guides for Tor Anonymity (`docs/en/tor-anonymity.md`) and P2P E2EE Messenger & Chatrooms (`docs/en/messenger.md`)
+
+### Fixed 🐞
+
+- Constrain nested Textual 8 `Tabs` widget heights (`height: 3; max-height: 3;`) across Torrents, Per-Torrent, Messenger, and Preferences screens so sub-tab bars no longer expand over sibling tables and chat transcripts
+- Annotate `PluginManager.emit_hook` variadic parameters and repair stale cross-doc links so 15-locale `mkdocs --strict` builds exit cleanly without warnings
+
+### Internal 🔧
+
+- Add unit and loopback integration coverage for Tor SOCKS5h stream isolation, `TorController` ControlPort protocol, `TorAnonymityGuard`, `.onion` compact PEX, `SenderKeyRatchetState` group encryption, room moderation/rotation, `OnionRoomHub` fan-out, and TUI layout rendering
+
 ## [0.4.0] - 2026-12-13
 
 ### Exciting New Features 🎉

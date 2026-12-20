@@ -4060,6 +4060,122 @@ class ProxyConfig(BaseModel):
         return self
 
 
+class TorConfig(BaseModel):
+    """Tor anonymity, SOCKS5h circuit isolation, and v3 Onion Service configuration."""
+
+    enabled: bool = Field(
+        default=False,
+        description="Enable Tor anonymity routing and leak-prevention guard",
+    )
+    privacy_mode: str = Field(
+        default="disabled",
+        description="Tor privacy mode (disabled/tor_onion_only/tor_strict/tor_hybrid)",
+    )
+    socks_host: str = Field(
+        default="127.0.0.1",
+        description="Tor SOCKS5h daemon hostname or IP",
+    )
+    socks_port: int = Field(
+        default=9050,
+        ge=1,
+        le=65535,
+        description="Tor SOCKS5h daemon port (9050 system Tor, 9150 Tor Browser)",
+    )
+    control_enabled: bool = Field(
+        default=False,
+        description="Enable Tor ControlPort client for ADD_ONION hidden services and circuit management",
+    )
+    control_host: str = Field(
+        default="127.0.0.1",
+        description="Tor ControlPort hostname or IP",
+    )
+    control_port: int = Field(
+        default=9051,
+        ge=1,
+        le=65535,
+        description="Tor ControlPort TCP port",
+    )
+    control_password: Optional[str] = Field(
+        default=None,
+        description="Optional Tor ControlPort password for HASHEDPASSWORD authentication",
+    )
+    control_cookie_file: Optional[str] = Field(
+        default=None,
+        description="Optional path to Tor control_auth_cookie file for SAFECOOKIE authentication",
+    )
+    enable_onion_seeding: bool = Field(
+        default=True,
+        description="Provision Tor v3 Onion Service (ADD_ONION) via ControlPort for inbound seeding and onion rooms",
+    )
+    persist_onion_key: bool = Field(
+        default=False,
+        description="Persist Ed25519-V3 Onion Service key across restarts instead of ephemeral per-session keys",
+    )
+    onion_private_key_blob: Optional[str] = Field(
+        default=None,
+        description="Optional persisted Tor ED25519-V3 private key blob for deterministic .onion identity",
+    )
+    onion_virtual_port: int = Field(
+        default=6881,
+        ge=1,
+        le=65535,
+        description="Virtual TCP port advertised on the Tor v3 .onion service",
+    )
+    stream_isolation: str = Field(
+        default="per_swarm",
+        description="Tor SOCKS5 IsolateSOCKSAuth circuit isolation granularity (per_swarm/per_subsystem/single_circuit)",
+    )
+    anonymous_handshake: bool = Field(
+        default=True,
+        description="Sanitize HTTP User-Agent, tracker announce parameters, and BEP 10 metadata in Tor mode",
+    )
+    fail_closed: bool = Field(
+        default=True,
+        description="Never fall back to clearnet sockets if Tor SOCKS5h proxy is unreachable",
+    )
+
+    @field_validator("privacy_mode")
+    @classmethod
+    def validate_privacy_mode(cls, v: str) -> str:
+        """Validate Tor privacy mode."""
+        allowed = {"disabled", "tor_onion_only", "tor_strict", "tor_hybrid"}
+        v_norm = v.strip().lower()
+        if v_norm not in allowed:
+            msg = f"tor.privacy_mode must be one of {sorted(allowed)}, got {v}"
+            raise ValueError(msg)
+        return v_norm
+
+    @field_validator("stream_isolation")
+    @classmethod
+    def validate_stream_isolation(cls, v: str) -> str:
+        """Validate Tor stream isolation strategy."""
+        allowed = {"per_swarm", "per_subsystem", "single_circuit"}
+        v_norm = v.strip().lower()
+        if v_norm not in allowed:
+            msg = f"tor.stream_isolation must be one of {sorted(allowed)}, got {v}"
+            raise ValueError(msg)
+        return v_norm
+
+    @field_validator(
+        "control_password", "control_cookie_file", "onion_private_key_blob"
+    )
+    @classmethod
+    def normalize_optional_strings(cls, v: Optional[str]) -> Optional[str]:
+        """Convert blank env strings to None."""
+        if v is not None and v.strip() == "":
+            return None
+        return v
+
+    @model_validator(mode="after")
+    def sync_tor_enabled_and_mode(self) -> TorConfig:
+        """Keep ``enabled`` and ``privacy_mode`` consistent."""
+        if self.enabled and self.privacy_mode == "disabled":
+            self.privacy_mode = "tor_strict"
+        elif not self.enabled and self.privacy_mode != "disabled":
+            self.enabled = True
+        return self
+
+
 class IPFilterConfig(BaseModel):
     """IP filter configuration."""
 
@@ -5253,6 +5369,28 @@ class MessengerConfig(BaseModel):
         default=True,
         description="Encrypt local SQLite message history at rest with AES-256-GCM",
     )
+    enable_swarm_rooms: bool = Field(
+        default=False,
+        description="Allow opt-in multiuser chatrooms bound to torrent info_hash or XET workspace_id",
+    )
+    enable_onion_rooms: bool = Field(
+        default=True,
+        description="Allow hosting and joining Tor v3 .onion multiuser chatrooms when Tor is enabled",
+    )
+    enable_presence: bool = Field(
+        default=True,
+        description="Broadcast and accept signed ephemeral presence and typing indicators in rooms",
+    )
+    max_room_members: int = Field(
+        default=512,
+        ge=2,
+        le=10000,
+        description="Maximum members permitted in a single multiuser chatroom",
+    )
+    auto_rotate_epoch_on_leave: bool = Field(
+        default=True,
+        description="Automatically rotate room Sender Key epoch and blinded relay tag on member leave/kick/ban",
+    )
 
     @field_validator("cipher_suite")
     @classmethod
@@ -5319,6 +5457,10 @@ class Config(BaseModel):
     proxy: ProxyConfig = Field(
         default_factory=ProxyConfig,
         description="Proxy configuration",
+    )
+    tor: TorConfig = Field(
+        default_factory=TorConfig,
+        description="Tor anonymity, SOCKS5h circuit isolation, and v3 Onion Service configuration",
     )
     ml: MLConfig = Field(
         default_factory=MLConfig,

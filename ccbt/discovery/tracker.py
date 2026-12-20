@@ -401,11 +401,15 @@ class AsyncTrackerClient:
 
         # Setup proxy connector if enabled
         connector = self._create_connector(timeout)
+        from ccbt.security.tor_guard import TorAnonymityGuard
 
+        effective_ua = TorAnonymityGuard.get_effective_user_agent(
+            self.config, self.user_agent
+        )
         self.session = aiohttp.ClientSession(
             timeout=timeout,
             connector=connector,
-            headers={"User-Agent": self.user_agent},
+            headers={"User-Agent": effective_ua},
         )
 
         # Start tracker health manager
@@ -459,6 +463,30 @@ class AsyncTrackerClient:
                         exc_info=True,
                     )
                 ssl_context = None
+
+        # Route all HTTP/HTTPS tracker traffic through Tor SOCKS5h in strict/onion-only modes
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        if TorAnonymityGuard.get_privacy_mode(self.config) in {
+            "tor_strict",
+            "tor_onion_only",
+        }:
+            from ccbt.proxy.client import ProxyClient
+            from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+
+            tor_cfg = self.config.tor
+            user, pw = get_tor_isolation_manager().derive_credentials(
+                getattr(tor_cfg, "stream_isolation", "per_swarm"),
+                purpose="tracker",
+            )
+            return ProxyClient().create_proxy_connector(
+                proxy_host=tor_cfg.socks_host,
+                proxy_port=tor_cfg.socks_port,
+                proxy_type="socks5",
+                proxy_username=user,
+                proxy_password=pw,
+                timeout=timeout,
+            )
 
         # Check if proxy is enabled and should be used for trackers
         if (
@@ -525,6 +553,16 @@ class AsyncTrackerClient:
         """
         from urllib.parse import urlparse
 
+        from ccbt.security.tor_guard import TorAnonymityGuard
+        from ccbt.utils.onion import is_onion_host
+
+        if TorAnonymityGuard.is_strict_anonymous(self.config):
+            return False
+
+        parsed_early = urlparse(url)
+        if parsed_early.hostname and is_onion_host(parsed_early.hostname):
+            return False
+
         if not self.config.proxy or not self.config.proxy.enable_proxy:
             return False
 
@@ -571,6 +609,13 @@ class AsyncTrackerClient:
 
         # Clear task reference
         self._announce_task = None
+
+        hybrid_session = getattr(self, "_hybrid_tor_session", None)
+        if hybrid_session is not None:
+            with contextlib.suppress(Exception):
+                if not hybrid_session.closed:
+                    await hybrid_session.close()
+            self._hybrid_tor_session = None
 
         # Note: Properly close HTTP session to prevent "Unclosed client session" warnings
         if self.session:
@@ -1569,6 +1614,20 @@ class AsyncTrackerClient:
             is_udp = tracker_url_is_udp(normalized_url)
             fallback_url: Optional[str] = None
             tracker_host = urllib.parse.urlparse(normalized_url).hostname or ""
+
+            from ccbt.security.tor_guard import TorAnonymityGuard
+
+            allowed_by_tor, tor_block_reason = (
+                TorAnonymityGuard.check_tracker_url_allowed(normalized_url, self.config)
+            )
+            if not allowed_by_tor:
+                self.logger.debug(
+                    "Skipping tracker %s under Tor guard: %s",
+                    normalized_url[:100],
+                    tor_block_reason,
+                )
+                _tracker_announce_skip_reason.set("tor_guard_blocked")
+                return None
 
             # BEP 15 (UDP) uses 20-byte info_hash; BEP 41 extends UDP with URLData only. Skip UDP for 32-byte (XET).
             if is_udp and len(info_hash) == 32:
@@ -2975,7 +3034,42 @@ class AsyncTrackerClient:
             return False
         # Public trackers often redirect HTTPS to UDP ports over HTTP (e.g. opentrackr
         # 443 -> http://host:1337). That endpoint speaks BEP 15 UDP, not HTTP.
-        return not (parsed.scheme == "http" and port in {1337, 6969, 451})
+        if parsed.scheme == "http" and port in {1337, 6969, 451}:
+            return False
+        from ccbt.security.tor_guard import TorAnonymityGuard
+
+        allowed, _ = TorAnonymityGuard.check_tracker_url_allowed(target, self.config)
+        return allowed
+
+    async def _get_or_create_hybrid_tor_session(self) -> aiohttp.ClientSession:
+        """Create a dedicated Tor SOCKS5h ClientSession for .onion trackers in tor_hybrid mode."""
+        existing = getattr(self, "_hybrid_tor_session", None)
+        if existing is not None and not existing.closed:
+            return existing
+        from ccbt.proxy.client import ProxyClient
+        from ccbt.proxy.tor_dialer import get_tor_isolation_manager
+        from ccbt.security.tor_guard import GENERIC_TOR_USER_AGENT
+
+        tor_cfg = self.config.tor
+        timeout = aiohttp.ClientTimeout(total=30.0)
+        user, pw = get_tor_isolation_manager().derive_credentials(
+            getattr(tor_cfg, "stream_isolation", "per_swarm"),
+            purpose="tracker_onion",
+        )
+        connector = ProxyClient().create_proxy_connector(
+            proxy_host=tor_cfg.socks_host,
+            proxy_port=tor_cfg.socks_port,
+            proxy_type="socks5",
+            proxy_username=user,
+            proxy_password=pw,
+            timeout=timeout,
+        )
+        self._hybrid_tor_session = aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            headers={"User-Agent": GENERIC_TOR_USER_AGENT},
+        )
+        return self._hybrid_tor_session
 
     async def _read_tracker_http_response(
         self, url: str, tracker_host: str
@@ -2985,7 +3079,16 @@ class AsyncTrackerClient:
             msg = "HTTP session not initialized"
             raise RuntimeError(msg)
 
-        async with self.session.get(url, allow_redirects=False) as response:
+        from ccbt.security.tor_guard import TorAnonymityGuard
+        from ccbt.utils.onion import is_onion_host
+
+        active_session = self.session
+        if TorAnonymityGuard.get_privacy_mode(
+            self.config
+        ) == "tor_hybrid" and is_onion_host(tracker_host):
+            active_session = await self._get_or_create_hybrid_tor_session()
+
+        async with active_session.get(url, allow_redirects=False) as response:
             if tracker_host and tracker_url_implies_tls(url):
                 self._verify_tracker_certificate_pin(tracker_host, response)
             body = await response.read()
@@ -3064,19 +3167,47 @@ class AsyncTrackerClient:
         info_hash_encoded = urllib.parse.quote(info_hash, safe="")
         peer_id_encoded = urllib.parse.quote(peer_id, safe="")
 
+        from ccbt.security.tor_guard import TorAnonymityGuard
+        from ccbt.utils.onion import is_onion_host
+
+        raw_onion = getattr(self, "active_onion_host", None)
+        active_onion: Optional[str] = raw_onion if isinstance(raw_onion, str) else None
+        if (
+            not active_onion
+            and hasattr(self, "_session_manager")
+            and self._session_manager
+        ):
+            getter = getattr(self._session_manager, "get_primary_onion_host", None)
+            if callable(getter):
+                candidate = getter()
+                if isinstance(candidate, str):
+                    active_onion = candidate
+
+        sanitized = TorAnonymityGuard.sanitize_announce_params(
+            {"port": port}, self.config, active_onion_host=active_onion
+        )
+        effective_port = int(sanitized.get("port", port))
+        tracker_host = urllib.parse.urlparse(base_url).hostname or ""
+        # Use compact=0 for .onion trackers so dictionary-format .onion peers can be returned
+        compact_flag = "0" if is_onion_host(tracker_host) else "1"
+
         # Build query string manually to avoid double-encoding by urlencode()
         # urlencode() would re-encode already-encoded strings, causing HTTP 400 errors
         query_parts = [
             f"info_hash={info_hash_encoded}",
             f"peer_id={peer_id_encoded}",
-            f"port={port}",
+            f"port={effective_port}",
             f"uploaded={uploaded}",
             f"downloaded={downloaded}",
             f"left={left}",
-            "compact=1",
+            f"compact={compact_flag}",
             "numwant=200",  # Note: Request up to 200 peers (tracker may return fewer)
             # This helps with discoverability - more peers = better connectivity
         ]
+        if "ip" in sanitized:
+            query_parts.append(
+                f"ip={urllib.parse.quote(str(sanitized['ip']), safe='')}"
+            )
 
         # Add event if specified
         if event:

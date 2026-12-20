@@ -1,10 +1,11 @@
 # Network troubleshooting
 
-This page is a **placeholder** for detailed network diagnostics (NAT, firewalls, trackers, DHT, and listen ports). Until it is expanded, use:
+Operational diagnostics and tuning reference for swarm connectivity, NAT/firewalls, trackers, DHT, **Tor onion routing**, and daemon shutdown behavior. Also see:
 
-- [Configuration](configuration.md) — ports, bind addresses, and protocol toggles
+- [Configuration](configuration.md) — ports, bind addresses, `[tor]`, `[proxy]`, and protocol toggles
+- [Tor & Onion Anonymity](tor-anonymity.md) — `tor_strict` / `tor_onion_only` guardrails, SOCKS5h, and ControlPort setup
 - [Performance tuning](performance.md) — throughput and connection limits
-- [BEP XET](bep_xet.md) — Xet-specific setup when that protocol is enabled
+- [BEP XET](bep_xet.md) — XET discovery and custom magic compatibility
 
 If you hit a reproducible bug, open an issue with logs, OS, and `ccbt.toml` (redacted) on the project repository.
 
@@ -84,3 +85,11 @@ Operational levers for large tracker lists: **`CCBT_MAX_TRACKER_URLS_PER_TORRENT
 - **Fallback behavior:** If the shutdown bridge is unavailable, the endpoint can return non-success (`accepted=false`) with a fallback hint. CLI may then use signal-based fallback.
 - **Expected logs during shutdown:** Short-lived cleanup logs are normal, but sustained zero-peer DHT timeout spam should be reduced due to shutdown-time throttling and early quiesce.
 - **Operator check:** If shutdown appears stalled, compare time between `Daemon shutdown sequence started` and `Daemon stopped` and inspect whether repeated `DHT timeout calculated` / `Connection state distribution` lines are throttled.
+
+## Tor SOCKS5h, ControlPort & `.onion` Swarm Diagnostics
+
+- **Zero UDP / DHT peers in `tor_strict` or `tor_onion_only` is intentional:** `TorAnonymityGuard` hard-blocks BEP 15 UDP trackers, Mainline Kademlia DHT, uTP, LPD, UPnP/NAT-PMP, and WebRTC to prevent clearnet IP/DNS leaks. Ensure your torrent or magnet includes at least one HTTP/HTTPS or `.onion` tracker (`tr=http://<56-char>.onion/announce`), or exchange peers via 34-byte `.onion` PEX (`added.onion`).
+- **`SOCKS5` connection refused (`127.0.0.1:9050`):** Confirm your local `tor` daemon is running (`SocksPort 127.0.0.1:9050 IsolateSOCKSAuth`). Note that Tor Browser defaults to port `9150` while standalone `tor` defaults to `9050`—update `tor.socks_port` or pass `--socks-port 9150`.
+- **ControlPort `SAFECOOKIE` permission errors (`127.0.0.1:9051`):** When `tor.control_enabled = true` (needed for `ADD_ONION` seeding, `OnionRoomHub`, and `SIGNAL NEWNYM`), ensure the user running `ccbt` has read access to Tor's `control_auth_cookie` (`CookieAuthFileGroupReadable 1` in `torrc`) or set `tor.control_password` with `HashedControlPassword`.
+- **Deprecated v2 `.onion` addresses rejected:** 16-character v2 `.onion` addresses are cryptographically broken and discontinued by the Tor network; `ccbt.utils.onion` strictly validates 56-character v3 Ed25519 addresses (`rend-spec-v3.txt` SHA3-256 checksum).
+- **Non-Tor proxy peer routing:** When using `[proxy]` without `[tor]`, verify both `proxy.enable_proxy = true` and `proxy.proxy_for_peers = true` so outbound peer connections route through the proxy rather than only tracker HTTP requests.

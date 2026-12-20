@@ -3896,8 +3896,11 @@ async def test_strict_ltep_timeout_closes_connection_if_extension_not_seen(
             return_value=None,
         ):
             peer_manager._start_strict_ltep_timeout(connection)
-            # Windows timer slop: allow margin above the 0.05s strict timeout.
-            await asyncio.sleep(0.2)
+            timeout_task = peer_manager._strict_ltep_timeout_tasks.get(
+                "203.0.113.11:50101"
+            )
+            assert timeout_task is not None
+            await asyncio.wait_for(timeout_task, timeout=2.0)
             connection.close.assert_awaited_once()
             assert (
                 peer_manager._strict_ltep_timeout_tasks.get("203.0.113.11:50101")
@@ -3914,7 +3917,7 @@ async def test_strict_ltep_timeout_cleared_after_extension_handshake(peer_manage
     original_mode = peer_manager.config.security.authenticated_swarms.mode
     original_timeout = peer_manager.config.security.authenticated_swarms.strict_ltep_handshake_timeout_s
     peer_manager.config.security.authenticated_swarms.mode = "strict"
-    peer_manager.config.security.authenticated_swarms.strict_ltep_handshake_timeout_s = 0.05
+    peer_manager.config.security.authenticated_swarms.strict_ltep_handshake_timeout_s = 0.5
 
     connection = AsyncPeerConnection(
         peer_info=PeerInfo(ip="203.0.113.12", port=50102),
@@ -3929,9 +3932,16 @@ async def test_strict_ltep_timeout_cleared_after_extension_handshake(peer_manage
             return_value=None,
         ):
             peer_manager._start_strict_ltep_timeout(connection)
-            await asyncio.sleep(0.02)
+            timeout_task = peer_manager._strict_ltep_timeout_tasks.get(
+                "203.0.113.12:50102"
+            )
+            assert timeout_task is not None
+            # Yield one loop turn so _await_strict_ltep_handshake enters wait_for,
+            # without racing a tight wall-clock sleep under Windows GC/timer slop.
+            await asyncio.sleep(0)
             peer_manager._notify_strict_ltep_handshake_seen(connection)
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(timeout_task, timeout=2.0)
+            await asyncio.sleep(0.55)
             connection.close.assert_not_called()
             assert (
                 peer_manager._strict_ltep_timeout_tasks.get("203.0.113.12:50102")

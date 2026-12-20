@@ -352,6 +352,21 @@ proxy_for_peers = false
 proxy_for_webseeds = true
 proxy_bypass_list = []
 
+[tor]
+enabled = false
+privacy_mode = "disabled"
+socks_host = "127.0.0.1"
+socks_port = 9050
+control_enabled = false
+control_host = "127.0.0.1"
+control_port = 9051
+enable_onion_seeding = true
+persist_onion_key = false
+onion_virtual_port = 6881
+stream_isolation = "per_swarm"
+anonymous_handshake = true
+fail_closed = true
+
 [ml]
 peer_selection_enabled = false
 piece_prediction_enabled = false
@@ -477,6 +492,11 @@ secure_relay_urls = []
 secure_relay_only = false
 trusted_relay_peers = []
 enable_dht_offline_inbox = true
+enable_swarm_rooms = false
+enable_onion_rooms = true
+enable_presence = true
+max_room_members = 512
+auto_rotate_epoch_on_leave = true
 offline_store_backend = "auto"
 offline_ttl_seconds = 604800
 attachment_transport = "auto"

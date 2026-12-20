@@ -116,16 +116,33 @@ class SSLPeerConnection:
                     peer_opportunistic=True
                 )
 
-            # Create connection with SSL
+            # Create connection with SSL (over SOCKS5h/Tor tunnel when enabled)
             # Note: server_hostname is only used if verify_hostname=True
             server_hostname = host if verify_hostname else None
-
-            reader, writer = await asyncio.open_connection(
-                host=host,
-                port=port,
-                ssl=ssl_context,
-                server_hostname=server_hostname,
+            from ccbt.proxy.tor_dialer import (
+                open_proxied_stream,
+                should_use_proxy_for_peer,
             )
+
+            if should_use_proxy_for_peer(self.config, host):
+                reader, writer = await open_proxied_stream(
+                    host,
+                    port,
+                    config=self.config,
+                    purpose="peer",
+                    ssl_context=ssl_context,
+                    server_hostname=server_hostname,
+                    timeout=float(
+                        getattr(self.config.network, "connection_timeout", 30.0) or 30.0
+                    ),
+                )
+            else:
+                reader, writer = await asyncio.open_connection(
+                    host=host,
+                    port=port,
+                    ssl=ssl_context,
+                    server_hostname=server_hostname,
+                )
 
             self.stats.connections_successful += 1
             self.logger.debug("Established SSL connection to peer %s:%s", host, port)

@@ -459,8 +459,8 @@ uv run twine check dist/*
 
 ## Related Documentation
 
-- [Testing Patterns](testing-patterns) - Testing requirements and patterns
-- [Release Checklist](RELEASE_CHECKLIST.md) - Manual release process
+- [Testing Workflow](contributing.md#testing) - Testing requirements and patterns
+- [Release Checklist](https://github.com/CalculatorSoup/ccbt/blob/main/dev/RELEASE_CHECKLIST.md) - Manual release process (`dev/RELEASE_CHECKLIST.md`)
 - [Contributing Guide](contributing.md) - Development workflow
 - [Configuration](configuration.md) - Project configuration
 

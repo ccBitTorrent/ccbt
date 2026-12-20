@@ -71,6 +71,11 @@ except ImportError:
     msg_group = None  # type: ignore[assignment, misc]
 
 try:
+    from ccbt.cli.tor_commands import tor_group
+except ImportError:
+    tor_group = None  # type: ignore[assignment, misc]
+
+try:
     from ccbt.cli.ipfs_commands import (
         ipfs_add,
         ipfs_content,
@@ -3464,6 +3469,8 @@ if xet_group is not None:
     cli.add_command(xet_group)
 if msg_group is not None:
     cli.add_command(msg_group)
+if tor_group is not None:
+    cli.add_command(tor_group)
 if ipfs_group is not None:
     cli.add_command(ipfs_group)
 for _ipfs_top_cmd in (

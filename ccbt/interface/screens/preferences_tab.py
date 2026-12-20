@@ -54,8 +54,8 @@ class PreferencesTabContent(Container):  # type: ignore[misc]
     }
     
     #preferences-sub-tabs {
-        height: auto;
-        min-height: 3;
+        height: 3;
+        max-height: 3;
     }
     
     #preferences-sub-content {

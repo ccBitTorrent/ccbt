@@ -325,6 +325,68 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
                     classes="settings-control",
                 )
 
+            # --- 5. Tor Onion Routing, Stream Isolation & Hidden Services ---
+            yield Static(
+                _("5. Tor Onion Routing, Stream Isolation & v3 Hidden Services"),
+                classes="settings-section-header",
+            )
+            with Horizontal(classes="settings-row"):
+                yield Static(_("Enable Tor Onion Routing"), classes="settings-label")
+                yield Switch(value=False, id="cfg-tor-enabled")
+                yield Static(
+                    _("Provision v3 .onion Seeding"), classes="settings-label"
+                )
+                yield Switch(value=False, id="cfg-tor-onion-seeding")
+
+            with Horizontal(classes="settings-row"):
+                yield Static(_("Tor Privacy & Leak Mode"), classes="settings-label")
+                yield Select(
+                    [
+                        ("Disabled (Clearnet)", "disabled"),
+                        ("Tor Strict (Zero UDP/DHT/IP Leaks)", "tor_strict"),
+                        ("Tor Onion-Only (.onion Swarms Only)", "tor_onion_only"),
+                        ("Tor Hybrid (.onion via Tor + Clearnet)", "tor_hybrid"),
+                    ],
+                    value="disabled",
+                    allow_blank=False,
+                    id="cfg-tor-privacy-mode",
+                )
+                yield Static(_("Circuit Stream Isolation"), classes="settings-label")
+                yield Select(
+                    [
+                        ("Per Swarm / Room (Recommended)", "per_swarm"),
+                        ("Per Subsystem", "per_subsystem"),
+                        ("Single Shared Circuit", "single_circuit"),
+                    ],
+                    value="per_swarm",
+                    allow_blank=False,
+                    id="cfg-tor-isolation",
+                )
+
+            with Horizontal(classes="settings-row"):
+                yield Static(_("Tor SOCKS5h Host"), classes="settings-label")
+                yield Input(
+                    value="127.0.0.1",
+                    id="cfg-tor-socks-host",
+                    classes="settings-control",
+                )
+                yield Static(_("Tor SOCKS5h Port"), classes="settings-label")
+                yield Input(
+                    value="9050",
+                    id="cfg-tor-socks-port",
+                    classes="settings-control",
+                )
+
+            with Horizontal(classes="settings-row"):
+                yield Static(_("Enable Tor ControlPort"), classes="settings-label")
+                yield Switch(value=False, id="cfg-tor-control-enabled")
+                yield Static(_("Tor ControlPort Port"), classes="settings-label")
+                yield Input(
+                    value="9051",
+                    id="cfg-tor-control-port",
+                    classes="settings-control",
+                )
+
         with Horizontal(id="p2p-settings-actions"):
             yield Button(
                 _("Save & Apply Settings"),
@@ -335,6 +397,11 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
                 _("Sync Secure Relays Now"),
                 id="btn-p2p-sync-relays",
                 variant="success",
+            )
+            yield Button(
+                _("Rotate Tor Circuits"),
+                id="btn-p2p-tor-newnym",
+                variant="default",
             )
             yield Button(
                 _("Reset XET Magic to HF Default"),
@@ -393,6 +460,7 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
             msg_cfg = cfg.get("messenger", {}) if isinstance(cfg, dict) else {}
             xet_cfg = cfg.get("xet_sync", {}) if isinstance(cfg, dict) else {}
             ipfs_cfg = cfg.get("ipfs", {}) if isinstance(cfg, dict) else {}
+            tor_cfg = cfg.get("tor", {}) if isinstance(cfg, dict) else {}
 
             msg_status: dict[str, Any] = {}
             if self._data_provider and hasattr(
@@ -412,7 +480,9 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
             )
 
             self._update_status_banner(msg_status, magic_default)
-            self._populate_controls(msg_cfg, xet_cfg, ipfs_cfg, msg_status, magic_default)
+            self._populate_controls(
+                msg_cfg, xet_cfg, ipfs_cfg, msg_status, magic_default, tor_cfg=tor_cfg
+            )
         except Exception as exc:
             logger.debug("Failed loading P2P settings panel: %s", exc)
 
@@ -471,6 +541,7 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
         ipfs_cfg: dict[str, Any],
         msg_status: dict[str, Any],
         magic_default: dict[str, Any],
+        tor_cfg: Optional[dict[str, Any]] = None,
     ) -> None:
         relay_live = msg_status.get("relay", {})
 
@@ -589,6 +660,23 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
         if ipfs_cfg.get("api_url"):
             _set_input("cfg-ipfs-api-url", str(ipfs_cfg["api_url"]))
 
+        t_cfg = tor_cfg or {}
+        _set_switch("cfg-tor-enabled", t_cfg.get("enabled", False))
+        _set_switch("cfg-tor-onion-seeding", t_cfg.get("enable_onion_seeding", False))
+        _set_select(
+            "cfg-tor-privacy-mode", str(t_cfg.get("privacy_mode", "disabled"))
+        )
+        _set_select(
+            "cfg-tor-isolation", str(t_cfg.get("stream_isolation", "per_swarm"))
+        )
+        if t_cfg.get("socks_host"):
+            _set_input("cfg-tor-socks-host", str(t_cfg["socks_host"]))
+        if t_cfg.get("socks_port"):
+            _set_input("cfg-tor-socks-port", str(t_cfg["socks_port"]))
+        _set_switch("cfg-tor-control-enabled", t_cfg.get("control_enabled", False))
+        if t_cfg.get("control_port"):
+            _set_input("cfg-tor-control-port", str(t_cfg["control_port"]))
+
     async def save_and_apply_all(self) -> None:
         """Persist settings via config.set AND hot-apply Secure Relay & XET Magic."""
         try:
@@ -640,6 +728,26 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
             ipfs_api_url = (
                 self.query_one("#cfg-ipfs-api-url", Input).value.strip()
                 or "http://127.0.0.1:5001"
+            )
+
+            tor_enabled = self.query_one("#cfg-tor-enabled", Switch).value
+            tor_onion_seed = self.query_one("#cfg-tor-onion-seeding", Switch).value
+            tor_mode = str(self.query_one("#cfg-tor-privacy-mode", Select).value)
+            if tor_enabled and tor_mode == "disabled":
+                tor_mode = "tor_strict"
+            tor_isolation = str(self.query_one("#cfg-tor-isolation", Select).value)
+            tor_socks_host = (
+                self.query_one("#cfg-tor-socks-host", Input).value.strip()
+                or "127.0.0.1"
+            )
+            tor_socks_port = int(
+                self.query_one("#cfg-tor-socks-port", Input).value.strip() or "9050"
+            )
+            tor_ctrl_enabled = self.query_one(
+                "#cfg-tor-control-enabled", Switch
+            ).value
+            tor_ctrl_port = int(
+                self.query_one("#cfg-tor-control-port", Input).value.strip() or "9051"
             )
 
             if magic_mode != "hf_default" and not custom_magic:
@@ -713,7 +821,28 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
                     "enable_pinning": ipfs_pinning,
                     "api_url": ipfs_api_url,
                 },
+                "tor": {
+                    "enabled": tor_enabled,
+                    "privacy_mode": tor_mode,
+                    "socks_host": tor_socks_host,
+                    "socks_port": tor_socks_port,
+                    "control_enabled": tor_ctrl_enabled or tor_onion_seed,
+                    "control_port": tor_ctrl_port,
+                    "enable_onion_seeding": tor_onion_seed,
+                    "stream_isolation": tor_isolation,
+                },
             }
+            await self._exec(
+                "tor.configure",
+                enabled=tor_enabled,
+                privacy_mode=tor_mode,
+                socks_host=tor_socks_host,
+                socks_port=tor_socks_port,
+                control_enabled=tor_ctrl_enabled or tor_onion_seed,
+                control_port=tor_ctrl_port,
+                enable_onion_seeding=tor_onion_seed,
+                stream_isolation=tor_isolation,
+            )
             if relay_token:
                 nested_update["messenger"]["secure_relay_auth_token"] = relay_token
             if custom_magic:
@@ -781,6 +910,18 @@ class P2PAndProtocolSettingsWidget(Container):  # type: ignore[misc]
                 await self._load_current_settings()
             else:
                 self._render_feedback(err, error=True)
+        elif bid == "btn-p2p-tor-newnym":
+            ok, err, data = await self._exec("tor.newnym", force=True)
+            if ok and isinstance(data, dict):
+                self._render_feedback(
+                    _("Rotated Tor circuits (isolation generation #{g}).").format(
+                        g=data.get("isolation_generation", 0)
+                    )
+                )
+            else:
+                self._render_feedback(
+                    _("Tor circuit rotation error: {e}").format(e=err), error=True
+                )
         elif bid == "btn-p2p-refresh-settings":
             await self._load_current_settings()
             self._render_feedback(_("Refreshed live settings and relay status."))

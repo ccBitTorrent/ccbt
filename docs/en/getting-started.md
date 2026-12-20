@@ -1,206 +1,150 @@
 # Getting Started
 
-Welcome to ccBitTorrent! This guide will help you get up and running quickly with our high-performance BitTorrent client. For the TUI dashboard see [Bitonic](bitonic.md); for the full CLI see [btbt CLI](btbt-cli.md).
+Welcome to **ccBitTorrent**! This guide walks you through installing the client, starting the background daemon, launching the **Bitonic** terminal dashboard, and running your first clearnet, **Tor `.onion`**, **BEP XET**, **IPFS**, and **E2EE Messenger** workflows.
 
-!!! tip "BEP XET Protocol Extension"
-    ccBitTorrent includes the Xet Protocol Extension (BEP XET) for content-defined chunking and cross-torrent deduplication. All claims in `dev/xet-claim-registry.yaml` are supported. [Learn more about BEP XET →](bep_xet.md)
+![Bitonic Live Split-Pane Dashboard](../assets/screenshots/tui/dashboard-overview.png)
+
+---
 
 ## Installation
 
 ### Prerequisites
 
-- Python 3.8 or higher
-- [UV](https://astral.sh/uv) package manager (recommended)
+- **Python 3.10+** (Python 3.12 recommended)
+- **[UV](https://astral.sh/uv)** package manager
+- *(Optional)* Local `tor` daemon (`SocksPort 9050`, `ControlPort 9051`) for Tor routing and v3 `.onion` hidden services
+- *(Optional)* Local Kubo IPFS node (`127.0.0.1:5001`) — ccBitTorrent also includes an embedded local CIDv1 fallback store and HTTPS gateway client
 
-### Install UV
+### Install UV & ccBitTorrent
 
-Install UV from the official installation script:
-- macOS/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- Windows: `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`
-
-### Install ccBitTorrent
-
-Install from PyPI:
 ```bash
-uv pip install ccbittorrent
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows (PowerShell)
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-Or install from source:
+Install from PyPI or from source:
+
 ```bash
+# From PyPI
+uv pip install ccbittorrent
+
+# Or editable install from source
 git clone https://github.com/ccBittorrent/ccbt.git
 cd ccbt
-uv pip install -e .
+uv sync
 ```
 
-Entry points are defined in [pyproject.toml](https://github.com/ccBittorrent/ccbt/blob/main/pyproject.toml). **Bitonic** (recommended): `uv run bitonic` or `uv run ccbt dashboard` — see [Bitonic Guide](bitonic.md). **btbt CLI:** `uv run btbt` — see [btbt CLI Reference](btbt-cli.md). **ccbt:** `uv run ccbt`.
+---
 
-## Quick Start
+## Step 1: Start the Daemon & Launch Bitonic {#start-daemon}
 
-### Start the Daemon {#start-daemon}
+Running the background daemon lets **Bitonic** and `btbt` CLI commands share live state seamlessly over loopback IPC + WebSocket:
 
-ccBitTorrent can run in daemon mode for background operation, or locally for single-session downloads.
-
-**Start the daemon (recommended for multiple torrents):**
 ```bash
 # Start daemon in background
 uv run btbt daemon start
 
-# Start daemon in foreground (for debugging)
-uv run btbt daemon start --foreground
-
-# Check daemon status
+# Verify daemon health
 uv run btbt daemon status
-```
 
-The daemon runs in the background and manages all torrent sessions. CLI commands automatically connect to the daemon when it's running.
-
-**Run locally (without daemon):**
-```bash
-# Commands will run in local mode if daemon is not running
-uv run btbt download movie.torrent
-```
-
-### Launch Bitonic (Recommended)
-
-Start the terminal dashboard:
-```bash
+# Launch the Bitonic TUI dashboard
 uv run bitonic
 ```
 
-Or via the CLI:
+Inside Bitonic, press `i` to open **Quick Add** (`magnet:?`, `.torrent`, `tonic?:`, or `ipfs://`), `o` for the **11-step Advanced Add Wizard**, or `F2` for the **Unified Navigation Menu**:
+
+![Bitonic Quick Add Modal](../assets/screenshots/tui/quick-add-modal.png)
+
+---
+
+## Step 2: Download a Torrent or Magnet {#download-torrent}
+
 ```bash
-uv run ccbt dashboard
-```
+# Download from a .torrent file
+uv run btbt download ubuntu-24.04.2-desktop-amd64.iso.torrent
 
-With custom refresh rate:
-```bash
-uv run ccbt dashboard --refresh 2.0
-```
-
-### Download a Torrent {#download-torrent}
-
-Using the CLI:
-```bash
-# Download from torrent file
-uv run btbt download movie.torrent
-
-# Download from magnet link
+# Download from a magnet URI (v1 btih or BEP 52 v2 btmh)
 uv run btbt magnet "magnet:?xt=urn:btih:..."
 
-# Magnet with interactive file selection (wait for metadata, then choose files)
+# Interactive file selection & bandwidth caps
 uv run btbt magnet "magnet:?xt=urn:btih:..." --interactive --select-files
-
-# With rate limits
-uv run btbt download movie.torrent --download-limit 1024 --upload-limit 512
-
-# Resume from checkpoint
-uv run btbt download movie.torrent --resume
+uv run btbt download movie.torrent --download-limit 4096 --upload-limit 1024 --resume
 ```
 
-See [btbt CLI Reference](btbt-cli.md) for all download options.
+---
 
-### Quick start: XET shared workspace {#xet-quick-start}
+## Step 3: Anonymous Tor Routing & `.onion` Seeding {#tor-quick-start}
 
-XET lets you sync folders over the BitTorrent network (content-defined chunking, P2P discovery). Use it to **share** a folder (get a link and start syncing) or **join** someone else's workspace.
-
-**Prerequisites:** Start the daemon and enable XET:
+Route all peer and tracker traffic through Tor with zero UDP/DHT/DNS leaks and per-swarm SOCKS5 stream isolation:
 
 ```bash
-uv run btbt daemon start
+# Enable strict zero-leak Tor mode via 127.0.0.1:9050
+uv run btbt tor enable --mode tor_strict --socks-port 9050
+
+# Provision a v3 .onion hidden service via ControlPort 9051 for anonymous seeding
+uv run btbt tor onion-add --virtual-port 6881 --target-port 6881
+
+# Check active guardrails and rotate circuits
+uv run btbt tor status
+uv run btbt tor newnym
+```
+
+See the full [Tor & Onion Anonymity Guide](tor-anonymity.md) for `tor_onion_only`, `tor_hybrid`, and `.onion` PEX details.
+
+---
+
+## Step 4: Share a Deduplicated BEP XET Workspace {#xet-quick-start}
+
+BEP XET (`xet-blake3-gearhash-lz4:v2`) syncs live folders across peers with 64 KiB Gearhash content-defined chunking and optional private custom magic isolation:
+
+```bash
+# Enable XET (and optionally configure private custom_keyed magic)
 uv run ccbt xet enable
-```
+uv run btbt xet magic --mode custom_keyed --secret "team-alpha-shared-secret"
 
-**Share a folder (create link and start syncing):**
-
-```bash
-# 1. Generate a .tonic file and shareable tonic?: link
+# Create a .tonic descriptor + shareable tonic?: URI and start syncing
 uv run btbt tonic create ./my-project --generate-link
-
-# 2. Register the folder with the daemon so it is watched and synced (choose one):
-#    - Sync from the .tonic into the same folder (registers the workspace):
 uv run btbt tonic sync ./my-project.tonic --output ./my-project
-#    - Or add the folder via the Bitonic dashboard (XET / folder sync screen)
-```
 
-**Join a workspace from a link or .tonic file:**
-
-```bash
-# From a tonic?: link (share this format with others)
+# Join from a shareable tonic?: link on another machine
 uv run btbt tonic sync "tonic?:xt=urn:xet:..." --output ./joined-workspace
-
-# From a .tonic file (local path)
-uv run btbt tonic sync ./project.tonic --output ./project-copy
-
-# From a remote .tonic URL (http or https)
-uv run btbt tonic sync "https://example.com/workspace.tonic" --output ./joined-workspace
+uv run btbt tonic status ./joined-workspace
 ```
 
-Always specify an explicit `--output` directory when joining.
+See [BEP XET](bep_xet.md) for full protocol and custom magic documentation.
 
-**Joining from a tonic?: link only (cold link):** If you have only the link and no .tonic file, the client will discover peers (using DHT and any trackers or source peers in the link), fetch the workspace metadata from those peers via the XET extension, then start syncing. Ensure the daemon is running and at least one peer for that workspace is reachable.
+---
 
-**Joining from a remote URL:** You can pass an `http://` or `https://` URL to a .tonic file; the client fetches the file from the URL and then proceeds as with a local .tonic path.
+## Step 5: End-to-End Encrypted P2P Chat & `.onion` Rooms {#messenger-quick-start}
 
-**Check sync status:**
+Collaborate over forward-secret 1:1 DMs, multiuser Sender-Key chatrooms, or self-hosted Tor `.onion` room hubs:
 
 ```bash
-uv run btbt tonic status ./my-project
+# Inspect your Ed25519 public key and 8-group Safety Fingerprint
+uv run btbt msg identity
+
+# Create an E2EE multiuser room (add --type onion_hub --host-onion-hub for Tor hidden service hosting)
+uv run btbt msg room create "Ops Team" --topic "Release coordination"
+
+# Generate a signed ccbt-room:// invite link and join from another node
+uv run btbt msg room invite <room_id> --ttl 3600
+uv run btbt msg room join "ccbt-room://v1/..."
 ```
 
-**Other XET commands**:
+See the [P2P Messenger & Chatrooms Guide](messenger.md) for RBAC moderation, epoch rotation on kick/ban, encrypted attachments, and slash commands.
 
-```bash
-ccbt xet migrate-legacy /path/to/legacy-workspace
-ccbt cas serve
-ccbt hub serve
-```
+---
 
-**Other XET status commands:**
+## Step 6: Configure `ccbt.toml` {#configure}
 
-```bash
-# Generate shareable link from folder or .tonic file
-uv run btbt tonic link ./my-project
-uv run btbt tonic link ./my-project --tonic-file ./my-project.tonic
+Customize your deployment via `ccbt.toml` (auto-reloaded on save) or `btbt config`:
 
-# XET protocol status and cache
-uv run ccbt xet status
-uv run ccbt xet stats
-```
+- Default template: [`ccbt.toml`](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml)
+- Environment overrides: [`env.example`](https://github.com/ccBittorrent/ccbt/blob/main/env.example)
+- Full reference: [Configuration Guide](configuration.md)
 
-See [BEP XET](bep_xet.md) for protocol details, configuration, and the full CLI reference in [btbt CLI](btbt-cli.md#xet-workspace-commands). A one-command **share** flow (watch folder + get link in a single step) is specified in the [XET native specification](xet-native-spec.md).
-
-### Configure ccBitTorrent {#configure}
-
-Create a `ccbt.toml` file in your working directory. Reference the example configuration:
-- Default config: [ccbt.toml](https://github.com/ccBittorrent/ccbt/blob/main/ccbt.toml)
-- Environment variables: [env.example](https://github.com/ccBittorrent/ccbt/blob/main/env.example)
-- Configuration system: [ccbt/config/config.py](https://github.com/ccBittorrent/ccbt/blob/main/ccbt/config/config.py)
-
-!!! warning "Windows Path Resolution"
-    On Windows, daemon-related paths (PID files, state directories) use `_get_daemon_home_dir()` helper from `ccbt/daemon/daemon_manager.py` for consistent path resolution, especially with spaces in usernames. See [Configuration Guide - Windows Path Resolution](configuration.md#daemon-home-dir) for details.
-
-See [Configuration Guide](configuration.md) for detailed configuration options.
-
-## Project Reports
-
-View project quality metrics and reports:
-
-- **Code Coverage**: [reports/coverage.md](reports/coverage.md) - Comprehensive code coverage analysis
-- **Security Report**: [reports/bandit/index.md](reports/bandit/index.md) - Security scanning results from Bandit
-- **Benchmarks**: [reports/benchmarks/index.md](reports/benchmarks/index.md) - Performance benchmark results
-
-These reports are automatically generated and updated as part of our continuous integration process.
-
-## Next Steps
-
-- [Bitonic](bitonic.md) - Learn about the terminal dashboard interface
-- [btbt CLI](btbt-cli.md) - Complete command-line interface reference
-- [Configuration](configuration.md) - Detailed configuration options
-- [Performance Tuning](performance.md) - Optimization guide
-- [API Reference](API.md) - Python API documentation including monitoring features
-
-## Getting Help
-
-- Use `uv run bitonic --help` or `uv run btbt --help` for command help
-- Check the [btbt CLI Reference](btbt-cli.md) for detailed options
-- Visit our [GitHub repository](https://github.com/ccBittorrent/ccbt) for issues and discussions
+!!! note "Windows Daemon Home Path Resolution"
+    On Windows, daemon PID and state files resolve consistently through `_get_daemon_home_dir()` (`ccbt/daemon/daemon_manager.py`), including user profiles containing spaces. See [Configuration Guide — Windows Path Resolution](configuration.md#daemon-home-dir).

@@ -50,13 +50,21 @@ class LoopbackRelayHub:
                 box.append((expires_at, dict(envelope_dict)))
 
     @classmethod
-    def pull(cls, hub_name: str, recipient_tag: str) -> list[dict[str, Any]]:
-        """Drain non-expired opaque envelopes for ``recipient_tag`` from ``hub_name``."""
+    def pull(
+        cls, hub_name: str, recipient_tag: str, *, consume: bool = True
+    ) -> list[dict[str, Any]]:
+        """Fetch non-expired opaque envelopes for ``recipient_tag`` from ``hub_name``."""
         now = time.time()
         with cls._lock:
             hub = cls._mailboxes.get(hub_name, {})
-            box = hub.pop(recipient_tag, [])
-            return [env for exp, env in box if exp >= now]
+            if consume:
+                box = hub.pop(recipient_tag, [])
+                return [env for exp, env in box if exp >= now]
+            box = hub.get(recipient_tag, [])
+            alive = [(exp, env) for exp, env in box if exp >= now]
+            if recipient_tag in hub:
+                hub[recipient_tag] = alive
+            return [dict(env) for _, env in alive]
 
     @classmethod
     def clear(cls) -> None:
@@ -91,6 +99,7 @@ class SecureRelayClient:
         offline_store_backend: str = "auto",
         offline_ttl_seconds: int = 604800,
         ipfs_protocol: Optional[IPFSProtocol] = None,
+        config: Any = None,
     ) -> None:
         """Initialize SecureRelayClient."""
         self.enable_secure_relay = enable_secure_relay
@@ -104,6 +113,7 @@ class SecureRelayClient:
         self.offline_store_backend = offline_store_backend
         self.offline_ttl_seconds = offline_ttl_seconds
         self.ipfs_protocol = ipfs_protocol
+        self.config = config
 
         self.pushed_count = 0
         self.pulled_count = 0
@@ -196,6 +206,80 @@ class SecureRelayClient:
         with urllib.request.urlopen(req, timeout=8.0) as resp:  # nosec B310
             return 200 <= int(resp.status) < 300
 
+    async def _http_push_via_socks(
+        self, base_url: str, recipient_tag: str, body_bytes: bytes, config: Any
+    ) -> bool:
+        import aiohttp
+
+        from ccbt.proxy.client import ProxyClient
+        from ccbt.proxy.tor_dialer import resolve_effective_proxy
+
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or ""
+        spec = resolve_effective_proxy(
+            config, host, purpose="messenger_relay", isolation_key=recipient_tag[:16]
+        )
+        if spec is None:
+            return await to_thread_compat(
+                self._http_push_sync, base_url, recipient_tag, body_bytes
+            )
+        connector = ProxyClient().create_proxy_connector(
+            proxy_host=spec.host,
+            proxy_port=spec.port,
+            proxy_type=spec.proxy_type,
+            proxy_username=spec.username,
+            proxy_password=spec.password,
+        )
+        endpoint = f"{base_url.rstrip('/')}/v1/mailbox/{recipient_tag}"
+        headers = {
+            "Content-Type": "application/json",
+            "X-TTL-Seconds": str(self.offline_ttl_seconds),
+        }
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        async with aiohttp.ClientSession(
+            connector=connector, timeout=timeout
+        ) as session, session.post(endpoint, data=body_bytes, headers=headers) as resp:
+            return 200 <= int(resp.status) < 300
+
+    async def _http_pull_via_socks(
+        self, base_url: str, recipient_tag: str, config: Any
+    ) -> list[dict[str, Any]]:
+        import aiohttp
+
+        from ccbt.proxy.client import ProxyClient
+        from ccbt.proxy.tor_dialer import resolve_effective_proxy
+
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or ""
+        spec = resolve_effective_proxy(
+            config, host, purpose="messenger_relay", isolation_key=recipient_tag[:16]
+        )
+        if spec is None:
+            return await to_thread_compat(self._http_pull_sync, base_url, recipient_tag)
+        connector = ProxyClient().create_proxy_connector(
+            proxy_host=spec.host,
+            proxy_port=spec.port,
+            proxy_type=spec.proxy_type,
+            proxy_username=spec.username,
+            proxy_password=spec.password,
+        )
+        endpoint = f"{base_url.rstrip('/')}/v1/mailbox/{recipient_tag}"
+        headers = {"Accept": "application/json"}
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        async with aiohttp.ClientSession(
+            connector=connector, timeout=timeout
+        ) as session, session.get(endpoint, headers=headers) as resp:
+            raw = await resp.text()
+        data = json.loads(raw) if raw.strip() else []
+        if isinstance(data, dict):
+            envelopes = data.get("envelopes", [])
+            return envelopes if isinstance(envelopes, list) else []
+        return data if isinstance(data, list) else []
+
     def _http_pull_sync(
         self, base_url: str, recipient_tag: str
     ) -> list[dict[str, Any]]:
@@ -221,6 +305,7 @@ class SecureRelayClient:
         envelope: SecureEnvelopeV2,
         *,
         extra_relay_urls: Optional[list[str]] = None,
+        recipient_tag_override: Optional[str] = None,
     ) -> bool:
         """Push an E2EE envelope to configured or contact-hinted blind relays."""
         urls = list(
@@ -229,10 +314,12 @@ class SecureRelayClient:
         if not self.enable_secure_relay or not urls:
             return False
 
-        tag = envelope.recipient_tag()
+        tag = recipient_tag_override or envelope.recipient_tag()
         env_dict = envelope.to_dict()
         payload_bytes = json.dumps(env_dict, separators=(",", ":")).encode("utf-8")
         delivered_any = False
+
+        from ccbt.utils.onion import is_onion_host
 
         for url in urls:
             try:
@@ -243,12 +330,23 @@ class SecureRelayClient:
                     )
                     delivered_any = True
                 else:
-                    ok = await to_thread_compat(
-                        self._http_push_sync, url, tag, payload_bytes
+                    host = urllib.parse.urlparse(url).hostname or ""
+                    use_socks = is_onion_host(host) or (
+                        self.config is not None
+                        and getattr(getattr(self.config, "tor", None), "enabled", False)
+                        is True
                     )
+                    if use_socks:
+                        ok = await self._http_push_via_socks(
+                            url, tag, payload_bytes, self.config
+                        )
+                    else:
+                        ok = await to_thread_compat(
+                            self._http_push_sync, url, tag, payload_bytes
+                        )
                     if ok:
                         delivered_any = True
-            except (urllib.error.URLError, ValueError, OSError) as exc:
+            except Exception as exc:
                 self.last_error = str(exc)
                 logger.debug("Secure relay push to %s failed: %s", url, exc)
 
@@ -256,21 +354,50 @@ class SecureRelayClient:
             self.pushed_count += 1
         return delivered_any
 
-    async def pull_envelopes(self, recipient_tags: list[str]) -> list[dict[str, Any]]:
+    async def pull_envelopes(
+        self,
+        recipient_tags: list[str],
+        *,
+        extra_relay_urls: Optional[list[str]] = None,
+        shared_tags: Optional[set[str]] = None,
+    ) -> list[dict[str, Any]]:
         """Pull queued E2EE envelopes for ``recipient_tags`` across configured relays."""
-        if not self.enable_secure_relay or not self.relay_urls:
+        urls = list(
+            dict.fromkeys(self.relay_urls + [u for u in (extra_relay_urls or []) if u])
+        )
+        if not urls or (not self.enable_secure_relay and not extra_relay_urls):
             return []
 
+        from ccbt.utils.onion import is_onion_host
+
+        non_consuming = shared_tags or set()
         collected: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for url in self.relay_urls:
+        for url in urls:
             for tag in recipient_tags:
                 try:
                     if url.startswith("loopback://"):
                         hub = url.split("loopback://", 1)[1] or "default"
-                        items = LoopbackRelayHub.pull(hub, tag)
+                        items = LoopbackRelayHub.pull(
+                            hub, tag, consume=(tag not in non_consuming)
+                        )
                     else:
-                        items = await to_thread_compat(self._http_pull_sync, url, tag)
+                        host = urllib.parse.urlparse(url).hostname or ""
+                        use_socks = is_onion_host(host) or (
+                            self.config is not None
+                            and getattr(
+                                getattr(self.config, "tor", None), "enabled", False
+                            )
+                            is True
+                        )
+                        if use_socks:
+                            items = await self._http_pull_via_socks(
+                                url, tag, self.config
+                            )
+                        else:
+                            items = await to_thread_compat(
+                                self._http_pull_sync, url, tag
+                            )
                     for item in items:
                         mid = str(item.get("msg_id", ""))
                         if mid and mid not in seen_ids:

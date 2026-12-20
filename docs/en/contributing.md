@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to ccBitTorrent! This document outlines the development process, code standards, and contribution workflow.
 
-**Quick start for contributors:** Clone the repo, run `uv sync --dev`, then `uv run pre-commit install --config dev/pre-commit-config.yaml` and `uv run pytest -c dev/pytest.ini tests/ -v`. See below for lint, type-check, and PR process. For CI workflow details see [CI/CD](CI_CD.md); for release steps see [Release Checklist](RELEASE_CHECKLIST.md).
+**Quick start for contributors:** Clone the repo, run `uv sync --dev`, then `uv run pre-commit install --config dev/pre-commit-config.yaml` and `uv run pytest -c dev/pytest.ini tests/ -v`. See below for lint, type-check, and PR process. For CI workflow details see [CI/CD](CI_CD.md); for release steps see the [Release Checklist](https://github.com/CalculatorSoup/ccbt/blob/main/dev/RELEASE_CHECKLIST.md) (`dev/RELEASE_CHECKLIST.md`).
 
 ## Project Overview
 

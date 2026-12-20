@@ -158,14 +158,24 @@ def msg_contacts() -> None:
     "-t", "--to", "recipient", default=None, help="Recipient Ed25519 pubkey hex"
 )
 @click.option("-R", "--room", "room_id", default=None, help="Room ID")
+@click.option("-r", "--reply-to", "reply_to", default=None, help="Parent message ID")
 @click.argument("text")
-def msg_send(recipient: Optional[str], room_id: Optional[str], text: str) -> None:
-    """Send an end-to-end encrypted message."""
+def msg_send(
+    recipient: Optional[str],
+    room_id: Optional[str],
+    reply_to: Optional[str],
+    text: str,
+) -> None:
+    """Send an end-to-end encrypted 1:1 or multiuser room message."""
     console = Console()
 
     async def _run(ex: UnifiedCommandExecutor) -> Any:
         return await ex.execute(
-            "msg.send", text=text, recipient=recipient, room_id=room_id
+            "msg.send",
+            text=text,
+            recipient=recipient,
+            room_id=room_id,
+            reply_to=reply_to,
         )
 
     res = asyncio.run(_with_executor(_run))
@@ -276,3 +286,475 @@ def msg_relay(
         console.print(f"[red]Error:[/red] {res.error}")
         raise SystemExit(1)
     click.echo(json.dumps(res.data or {}, indent=2))
+
+
+def _emit_result(res: Any, *, as_json: bool, summary: str = "") -> None:
+    """Emit JSON or rich summary for a CLI CommandResult."""
+    console = Console()
+    if not res.success:
+        console.print(f"[red]Error:[/red] {res.error}")
+        raise SystemExit(1)
+    data = res.data or {}
+    if as_json or not summary:
+        click.echo(json.dumps(data, indent=2))
+    else:
+        console.print(summary)
+
+
+@msg_group.command("edit")
+@click.argument("msg_id")
+@click.argument("new_text")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def msg_edit(msg_id: str, new_text: str, as_json: bool) -> None:
+    """Edit a previously authored E2EE message."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.edit", msg_id=msg_id, new_text=new_text)
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(res, as_json=as_json, summary=f"[green]Edited[/green] {msg_id}")
+
+
+@msg_group.command("redact")
+@click.argument("msg_id")
+@click.option("-r", "--reason", default="", help="Optional redaction reason")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def msg_redact(msg_id: str, reason: str, as_json: bool) -> None:
+    """Cryptographically redact an E2EE message."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.redact", msg_id=msg_id, reason=reason)
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(res, as_json=as_json, summary=f"[yellow]Redacted[/yellow] {msg_id}")
+
+
+@msg_group.command("react")
+@click.argument("msg_id")
+@click.argument("emoji")
+@click.option("-u", "--remove", is_flag=True, help="Remove reaction")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def msg_react(msg_id: str, emoji: str, remove: bool, as_json: bool) -> None:
+    """Add or remove a signed emoji reaction on a message."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.react", msg_id=msg_id, emoji=emoji, remove=remove)
+
+    res = asyncio.run(_with_executor(_run))
+    verb = "Removed reaction" if remove else "Reacted"
+    _emit_result(
+        res, as_json=as_json, summary=f"[green]{verb}[/green] {emoji} on {msg_id}"
+    )
+
+
+@msg_group.command("pin")
+@click.argument("msg_id")
+@click.option("-u", "--unpin", is_flag=True, help="Unpin message")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def msg_pin(msg_id: str, unpin: bool, as_json: bool) -> None:
+    """Pin or unpin a message in a room (moderator+)."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.pin", msg_id=msg_id, pinned=not unpin)
+
+    res = asyncio.run(_with_executor(_run))
+    verb = "Unpinned" if unpin else "Pinned"
+    _emit_result(res, as_json=as_json, summary=f"[green]{verb}[/green] {msg_id}")
+
+
+@msg_group.command("presence")
+@click.argument("room_id")
+@click.option(
+    "-s",
+    "--status",
+    type=click.Choice(["online", "typing", "idle", "offline"]),
+    default="online",
+    help="Ephemeral presence status",
+)
+@click.option("-n", "--nickname", default="", help="Display nickname")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def msg_presence(room_id: str, status: str, nickname: str, as_json: bool) -> None:
+    """Broadcast ephemeral Ed25519-signed presence / typing indicator."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.presence", room_id=room_id, status=status, nickname=nickname
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[cyan]Presence[/cyan] {status} broadcast to {room_id}",
+    )
+
+
+@msg_group.group("room")
+def msg_room_group() -> None:
+    """Multiuser E2EE Chatrooms (Group, Workspace, Swarm & Tor Onion Rooms)."""
+
+
+@msg_room_group.command("create")
+@click.argument("name")
+@click.option(
+    "-T",
+    "--type",
+    "room_type",
+    type=click.Choice(["group", "workspace", "swarm", "onion"]),
+    default="group",
+    help="Multiuser room type",
+)
+@click.option(
+    "-m", "--member", "members", multiple=True, help="Initial member Ed25519 pubkey"
+)
+@click.option(
+    "-w", "--workspace", "workspace_id", default=None, help="Bound XET workspace ID"
+)
+@click.option("-t", "--topic", default="", help="Initial room topic")
+@click.option(
+    "-r", "--relay", "relay_urls", multiple=True, help="Room relay mailbox URL"
+)
+@click.option(
+    "-O",
+    "--host-onion-hub",
+    is_flag=True,
+    help="Self-host a Tor v3 .onion room hub via ControlPort",
+)
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_create_cmd(
+    name: str,
+    room_type: str,
+    members: tuple[str, ...],
+    workspace_id: Optional[str],
+    topic: str,
+    relay_urls: tuple[str, ...],
+    host_onion_hub: bool,
+    as_json: bool,
+) -> None:
+    """Create a multiuser E2EE room with Sender Keys & RBAC."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_create",
+            name=name,
+            room_type=room_type,
+            members=list(members) if members else None,
+            workspace_id=workspace_id,
+            topic=topic,
+            relay_urls=list(relay_urls) if relay_urls else None,
+            host_onion_hub=host_onion_hub,
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=(
+            f"[green]Created room[/green] {d.get('name')} ({d.get('room_id')})\n"
+            f"Invite URI: {d.get('invite_uri')}"
+        ),
+    )
+
+
+@msg_room_group.command("list")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_list_cmd(as_json: bool) -> None:
+    """List multiuser and direct E2EE rooms."""
+    console = Console()
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.room_list")
+
+    res = asyncio.run(_with_executor(_run))
+    if not res.success:
+        console.print(f"[red]Error:[/red] {res.error}")
+        raise SystemExit(1)
+    rooms = (res.data or {}).get("rooms", [])
+    if as_json:
+        click.echo(json.dumps({"rooms": rooms}, indent=2))
+        return
+    table = Table(title="E2EE Chatrooms")
+    table.add_column("Room ID", style="cyan")
+    table.add_column("Name", style="bold")
+    table.add_column("Type")
+    table.add_column("Epoch")
+    table.add_column("Members")
+    table.add_column("Unread")
+    for r in rooms:
+        meta = r.get("metadata") or {}
+        table.add_row(
+            str(r.get("room_id", "")),
+            str(r.get("name", "")),
+            str(r.get("room_type", "")),
+            str(meta.get("epoch", 0)),
+            str(len(r.get("members", []))),
+            str(r.get("unread_count", 0)),
+        )
+    console.print(table)
+
+
+@msg_room_group.command("info")
+@click.argument("room_id")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_info_cmd(room_id: str, as_json: bool) -> None:
+    """Inspect room roster, roles, epoch, DAG frontier, and presence."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.room_info", room_id=room_id)
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=(
+            f"[bold cyan]{d.get('name', room_id)}[/bold cyan] "
+            f"(type={d.get('room_type')}, epoch={d.get('epoch')}, "
+            f"members={len(d.get('members') or [])})"
+        ),
+    )
+
+
+@msg_room_group.command("invite")
+@click.argument("room_id")
+@click.option(
+    "-r",
+    "--role",
+    type=click.Choice(["admin", "moderator", "member", "readonly"]),
+    default="member",
+    help="Granted member role",
+)
+@click.option(
+    "-x", "--ttl", "ttl_seconds", default=604800, type=int, help="Invite TTL (seconds)"
+)
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_invite_cmd(room_id: str, role: str, ttl_seconds: int, as_json: bool) -> None:
+    """Generate a signed ccbt-room:// invite URI for a multiuser room."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_invite", room_id=room_id, role=role, ttl_seconds=ttl_seconds
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[bold green]Invite URI:[/bold green] {d.get('invite_uri')}",
+    )
+
+
+@msg_room_group.command("join")
+@click.argument("invite_uri")
+@click.option("-n", "--nickname", default="", help="Display nickname in room")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_join_cmd(invite_uri: str, nickname: str, as_json: bool) -> None:
+    """Join a multiuser room via signed ccbt-room:// invite URI."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_join", invite_uri=invite_uri, nickname=nickname
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[green]Joined room[/green] {d.get('name')} ({d.get('room_id')}) epoch={d.get('epoch')}",
+    )
+
+
+@msg_room_group.command("swarm-join")
+@click.argument("swarm_id")
+@click.option("-N", "--name", default="", help="Display room name")
+@click.option(
+    "-w",
+    "--workspace",
+    "workspace_id",
+    default=None,
+    help="XET workspace ID (custom magic bound)",
+)
+@click.option(
+    "-i", "--info-hash", "info_hash_hex", default=None, help="Torrent info_hash hex"
+)
+@click.option("-n", "--nickname", default="", help="Display nickname")
+@click.option("-r", "--relay", "relay_urls", multiple=True, help="Relay mailbox URL")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_swarm_join_cmd(
+    swarm_id: str,
+    name: str,
+    workspace_id: Optional[str],
+    info_hash_hex: Optional[str],
+    nickname: str,
+    relay_urls: tuple[str, ...],
+    as_json: bool,
+) -> None:
+    """Join an encrypted swarm/workspace chatroom derived from torrent or XET swarm ID."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_join_swarm",
+            swarm_id=swarm_id,
+            name=name,
+            workspace_id=workspace_id,
+            info_hash_hex=info_hash_hex,
+            nickname=nickname,
+            relay_urls=list(relay_urls) if relay_urls else None,
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[green]Joined swarm room[/green] {d.get('room_id')}",
+    )
+
+
+@msg_room_group.command("leave")
+@click.argument("room_id")
+@click.option(
+    "-p", "--purge", "purge_local", is_flag=True, help="Delete local room record"
+)
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_leave_cmd(room_id: str, purge_local: bool, as_json: bool) -> None:
+    """Leave a multiuser room."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_leave", room_id=room_id, purge_local=purge_local
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(res, as_json=as_json, summary=f"[yellow]Left room[/yellow] {room_id}")
+
+
+@msg_room_group.command("kick")
+@click.argument("room_id")
+@click.argument("public_key")
+@click.option("-r", "--reason", default="", help="Moderation reason")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_kick_cmd(room_id: str, public_key: str, reason: str, as_json: bool) -> None:
+    """Kick a member and rotate room epoch keys for post-compromise security."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_kick", room_id=room_id, target_pk=public_key, reason=reason
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[yellow]Kicked[/yellow] {public_key[:16]}... (new epoch={d.get('epoch')})",
+    )
+
+
+@msg_room_group.command("ban")
+@click.argument("room_id")
+@click.argument("public_key")
+@click.option("-r", "--reason", default="", help="Ban reason")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_ban_cmd(room_id: str, public_key: str, reason: str, as_json: bool) -> None:
+    """Ban a member and rotate room epoch keys."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_ban", room_id=room_id, target_pk=public_key, reason=reason
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[red]Banned[/red] {public_key[:16]}... (new epoch={d.get('epoch')})",
+    )
+
+
+@msg_room_group.command("role")
+@click.argument("room_id")
+@click.argument("public_key")
+@click.argument(
+    "new_role",
+    type=click.Choice(["admin", "moderator", "member", "readonly"]),
+)
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_role_cmd(room_id: str, public_key: str, new_role: str, as_json: bool) -> None:
+    """Update a room member's RBAC role."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_set_role",
+            room_id=room_id,
+            target_pk=public_key,
+            new_role=new_role,
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[green]Updated role[/green] {public_key[:16]}... -> {new_role}",
+    )
+
+
+@msg_room_group.command("rotate-keys")
+@click.argument("room_id")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_rotate_keys_cmd(room_id: str, as_json: bool) -> None:
+    """Advance room epoch and redistribute fresh Sender Keys to active members."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.room_rotate_keys", room_id=room_id)
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[green]Rotated room keys[/green] {room_id} -> epoch {d.get('epoch')}",
+    )
+
+
+@msg_room_group.command("topic")
+@click.argument("room_id")
+@click.argument("topic")
+@click.option("-N", "--name", default=None, help="Optional updated room name")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_topic_cmd(
+    room_id: str, topic: str, name: Optional[str], as_json: bool
+) -> None:
+    """Update room topic or name."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute(
+            "msg.room_set_topic", room_id=room_id, topic=topic, name=name
+        )
+
+    res = asyncio.run(_with_executor(_run))
+    _emit_result(
+        res, as_json=as_json, summary=f"[green]Updated topic[/green] for {room_id}"
+    )
+
+
+@msg_room_group.command("sync")
+@click.argument("room_id")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON")
+def room_sync_cmd(room_id: str, as_json: bool) -> None:
+    """Sync blinded room relays and anti-entropy DAG frontier."""
+
+    async def _run(ex: UnifiedCommandExecutor) -> Any:
+        return await ex.execute("msg.room_sync", room_id=room_id)
+
+    res = asyncio.run(_with_executor(_run))
+    d = res.data or {}
+    _emit_result(
+        res,
+        as_json=as_json,
+        summary=f"[green]Synced room[/green] {room_id} (heads={len(d.get('dag_heads') or [])})",
+    )

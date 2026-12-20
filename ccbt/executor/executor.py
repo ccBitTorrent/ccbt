@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ccbt.executor.session_adapter import SessionAdapter
 from ccbt.executor.ipfs_executor import IPFSExecutor
 from ccbt.executor.messenger_executor import MessengerExecutor
+from ccbt.executor.tor_executor import TorExecutor
 from ccbt.executor.xet_executor import XetExecutor
 
 
@@ -51,6 +52,7 @@ class UnifiedCommandExecutor(CommandExecutor):
         self.xet_executor = XetExecutor(adapter)
         self.ipfs_executor = IPFSExecutor(adapter)
         self.messenger_executor = MessengerExecutor(adapter)
+        self.tor_executor = TorExecutor(adapter)
 
     async def execute(
         self,
@@ -96,6 +98,8 @@ class UnifiedCommandExecutor(CommandExecutor):
             return await self.ipfs_executor.execute(command, *args, **kwargs)
         if command.startswith("msg."):
             return await self.messenger_executor.execute(command, *args, **kwargs)
+        if command.startswith("tor."):
+            return await self.tor_executor.execute(command, *args, **kwargs)
         return CommandResult(
             success=False,
             error=f"Unknown command: {command}",
